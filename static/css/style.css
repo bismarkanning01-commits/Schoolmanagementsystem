@@ -11,6 +11,7 @@
 :root {
     --school-primary: #1e293b;
     --school-accent: #2563eb;
+    --school-button-gradient: linear-gradient(135deg, var(--school-primary), var(--school-accent));
 }
 
 body {
@@ -207,7 +208,7 @@ body {
     width: 100%;
     display: block;
 
-    background: #ef4444;
+    background: var(--school-button-gradient);
     color: white !important;
 
     text-align: center;
@@ -218,7 +219,7 @@ body {
 }
 
 .logout-btn:hover {
-    background: #dc2626;
+    background: var(--school-button-gradient);
 }
 
 /* ==========================================
@@ -242,30 +243,6 @@ body {
 .user-role {
     background-color: var(--school-accent) !important;
     border-color: var(--school-accent) !important;
-}
-
-.btn-primary {
-    --bs-btn-color: #fff;
-    --bs-btn-bg: var(--school-accent);
-    --bs-btn-border-color: var(--school-accent);
-    --bs-btn-hover-color: #fff;
-    --bs-btn-hover-bg: var(--school-accent);
-    --bs-btn-hover-border-color: var(--school-accent);
-    --bs-btn-active-color: #fff;
-    --bs-btn-active-bg: var(--school-accent);
-    --bs-btn-active-border-color: var(--school-accent);
-}
-
-.btn-outline-primary {
-    --bs-btn-color: var(--school-accent);
-    --bs-btn-bg: transparent;
-    --bs-btn-border-color: var(--school-accent);
-    --bs-btn-hover-color: var(--school-accent);
-    --bs-btn-hover-bg: transparent;
-    --bs-btn-hover-border-color: var(--school-accent);
-    --bs-btn-active-color: var(--school-accent);
-    --bs-btn-active-bg: transparent;
-    --bs-btn-active-border-color: var(--school-accent);
 }
 
 .text-primary,
@@ -435,7 +412,25 @@ form textarea:focus {
 
 .btn {
     border-radius: 8px;
-    transition: .3s;
+    transition: transform .3s ease;
+}
+
+.btn,
+.btn:hover,
+.btn:focus,
+.btn:active,
+.btn.active,
+.btn:disabled,
+.btn.disabled {
+    color: #fff;
+    background: var(--school-button-gradient);
+    border-color: transparent;
+}
+
+.btn:focus-visible {
+    outline: 2px solid var(--school-accent);
+    outline-offset: 2px;
+    box-shadow: none;
 }
 
 .btn:hover {

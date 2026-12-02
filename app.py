@@ -102,11 +102,19 @@ def inject_school_theme():
     if not current_user.is_authenticated or not current_user.school_id:
         return {}
 
-    return {'school_theme': _school_theme_for_id(current_user.school_id)}
+    return {'school_theme': _school_theme_for_school(current_user.school)}
 
 
-def _school_theme_for_id(school_id):
-    hue = ((school_id - 1) * 137.508) % 360
+def _school_theme_for_school(school):
+    school_name = (school.name or '').casefold()
+    school_slug = (school.slug or '').casefold()
+    if 'senior victory' in school_name or 'senior-victory' in school_slug:
+        return {
+            'primary': '#6b7280',
+            'accent': '#c2410c'
+        }
+
+    hue = ((school.id - 1) * 137.508) % 360
     return {
         'primary': f'hsl({hue:.1f} 58% 30%)',
         'accent': f'hsl({hue:.1f} 65% 28%)'
@@ -2676,7 +2684,7 @@ def login(slug=None):
         login_path=login_path,
         login_school=login_school,
         school_theme=(
-            _school_theme_for_id(login_school.id)
+            _school_theme_for_school(login_school)
             if login_school
             else None
         )
