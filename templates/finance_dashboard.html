@@ -1,34 +1,69 @@
 {% extends 'base.html' %}
 {% block content %}
-<!-- YOUR CSS (IMPORTANT FIX) -->
-<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-
-<button onclick="history.back()"
-        class="btn btn-secondary mb-3">
-    ← Back
-</button>
-
-<h2>📊 Finance Dashboard</h2>
-
-<div class="card p-4">
-
-<canvas id="incomeChart"></canvas>
-
+<div class="container-fluid py-3">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <div><h2>Finance Reports</h2><p class="text-muted mb-0">Collections, debtors, term performance, and today's cash book.</p></div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('finance') }}">Finance</a>
+  </div>
+  <div class="row g-3 mb-4">
+    <div class="col-md-3"><div class="card p-3 h-100"><small class="text-muted">Collected Today</small><h3>GH₵ {{ '%.2f'|format(collected_today) }}</h3></div></div>
+    <div class="col-md-3"><div class="card p-3 h-100"><small class="text-muted">Collected This Week</small><h3>GH₵ {{ '%.2f'|format(collected_week) }}</h3></div></div>
+    <div class="col-md-3"><div class="card p-3 h-100"><small class="text-muted">Collected This Term{% if active_period %}: {{ active_period.term }}{% endif %}</small><h3>GH₵ {{ '%.2f'|format(collected_term) }}</h3>{% if active_period %}<small>{{ active_period.academic_year }}</small>{% endif %}</div></div>
+    <div class="col-md-3"><div class="card p-3 h-100"><small class="text-muted">Approved Expenses</small><h3>GH₵ {{ '%.2f'|format(expenses_total) }}</h3></div></div>
+  </div>
+  <div class="row g-3 mb-4">
+    <div class="col-lg-7">
+      <div class="card p-3 h-100">
+        <h4>Collections by Month</h4>
+        <canvas id="incomeChart"></canvas>
+      </div>
+    </div>
+    <div class="col-lg-5">
+      <div class="card p-3 h-100">
+        <h4>Income &amp; Expense Summary</h4>
+        <p>Other income: <strong>GH₵ {{ '%.2f'|format(other_income_total) }}</strong></p>
+        <p>Net cash flow for current term: <strong class="{{ 'text-success' if net_income >= 0 else 'text-danger' }}">GH₵ {{ '%.2f'|format(net_income) }}</strong></p>
+        <a class="btn btn-outline-primary" href="{{ url_for('finance_budgets') }}">View Budget vs Actual</a>
+      </div>
+    </div>
+  </div>
+  <div class="row g-3">
+    <div class="col-lg-6">
+      <div class="card p-3 h-100">
+        <h4>Class-wise Collection</h4>
+        <div class="table-responsive"><table class="table table-sm">
+          <thead><tr><th>Class</th><th>Total Collected</th></tr></thead>
+          <tbody>{% for class_name, total in class_collection %}<tr><td>{{ class_name }}</td><td>GH₵ {{ '%.2f'|format(total|float) }}</td></tr>{% else %}<tr><td colspan="2" class="text-muted">No fee collections.</td></tr>{% endfor %}</tbody>
+        </table></div>
+      </div>
+    </div>
+    <div class="col-lg-6">
+      <div class="card p-3 h-100">
+        <h4>Debtors</h4>
+        <div class="table-responsive"><table class="table table-sm">
+          <thead><tr><th>Student</th><th>Term / Year</th><th>Balance</th></tr></thead>
+          <tbody>{% for student, invoice, balance in debtors %}<tr><td>{{ student.name }}</td><td>{{ invoice.term or '—' }} / {{ invoice.academic_year or '—' }}</td><td class="text-danger">GH₵ {{ '%.2f'|format(balance) }}</td></tr>{% else %}<tr><td colspan="3" class="text-muted">No outstanding invoices.</td></tr>{% endfor %}</tbody>
+        </table></div>
+      </div>
+    </div>
+  </div>
+  <div class="card p-3 mt-3">
+    <h4>Daily Cash Book</h4>
+    <div class="table-responsive"><table class="table table-striped">
+      <thead><tr><th>Time</th><th>Type</th><th>Description</th><th>Amount</th></tr></thead>
+      <tbody>{% for row in cashbook %}<tr><td>{{ row.time.strftime('%H:%M') }}</td><td>{{ row.type }}</td><td>{{ row.description }}</td><td class="{{ 'text-danger' if row.amount < 0 else 'text-success' }}">GH₵ {{ '%.2f'|format(row.amount|abs) }}</td></tr>{% else %}<tr><td colspan="4" class="text-muted">No cashbook entries today.</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </div>
 </div>
-
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-
 <script>
 new Chart(document.getElementById("incomeChart"), {
-    type: "bar",
-    data: {
-        labels: {{ labels|tojson }},
-        datasets: [{
-            label: "Monthly Income",
-            data: {{ values|tojson }}
-        }]
-    }
+  type: "bar",
+  data: {
+    labels: {{ labels|tojson }},
+    datasets: [{ label: "Payments Received (GH₵)", data: {{ values|tojson }} }]
+  },
+  options: { responsive: true, maintainAspectRatio: false }
 });
 </script>
-
 {% endblock %}

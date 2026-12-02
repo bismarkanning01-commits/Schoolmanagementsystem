@@ -117,6 +117,160 @@
 
 <hr>
 
+<div class="card p-4 shadow mt-4">
+    <h4>Scan Student ID</h4>
+    <p class="text-muted">
+        Scan a student's QR ID card to mark them present and notify their parent/guardian by SMS.
+    </p>
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <label for="scan_term" class="form-label">Term</label>
+            <select id="scan_term" class="form-select">
+                {% for term in ['Term 1', 'Term 2', 'Term 3'] %}
+                <option value="{{ term }}" {% if selected_term == term %}selected{% endif %}>{{ term }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-6">
+            <label for="scan_academic_year" class="form-label">Academic Year</label>
+            <input id="scan_academic_year" type="text" class="form-control"
+                   value="{{ selected_year }}" placeholder="e.g. 2026/2027">
+        </div>
+    </div>
+    <div class="row g-3 align-items-end">
+        <div class="col-md-8">
+            <label for="scan_token" class="form-label">Card scanner input</label>
+            <input id="scan_token" type="text" class="form-control"
+                   placeholder="Focus here, then scan the QR code">
+        </div>
+        <div class="col-md-4">
+            <button type="button" class="btn btn-outline-primary w-100" id="start_camera">
+                Use Camera
+            </button>
+        </div>
+    </div>
+    <div class="mt-3" id="camera_container" hidden>
+        <video id="scan_video" class="w-100" style="max-width: 480px" autoplay muted playsinline></video>
+        <button type="button" class="btn btn-outline-secondary d-block mt-2" id="stop_camera">
+            Stop Camera
+        </button>
+    </div>
+    <div id="scan_message" class="alert mt-3 mb-0" role="status" aria-live="polite" hidden></div>
+</div>
+
+<script>
+(() => {
+    const scanUrl = {{ url_for('scan_student_attendance', class_id=classroom.id)|tojson }};
+    const tokenInput = document.getElementById('scan_token');
+    const termInput = document.getElementById('scan_term');
+    const yearInput = document.getElementById('scan_academic_year');
+    const message = document.getElementById('scan_message');
+    const video = document.getElementById('scan_video');
+    const cameraContainer = document.getElementById('camera_container');
+    const startButton = document.getElementById('start_camera');
+    let cameraStream = null;
+    let scanning = false;
+    let busy = false;
+
+    function showMessage(text, kind) {
+        message.textContent = text;
+        message.className = `alert alert-${kind} mt-3 mb-0`;
+        message.hidden = false;
+    }
+
+    async function submitScan(token) {
+        if (busy) return;
+        busy = true;
+        try {
+            const response = await fetch(scanUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    token,
+                    term: termInput.value,
+                    academic_year: yearInput.value
+                })
+            });
+            const result = await response.json();
+            if (!response.ok) {
+                showMessage(result.error || 'The student ID could not be checked in.', 'danger');
+                return;
+            }
+            showMessage(result.message, result.status === 'present' && result.sms_status === 'sent' ? 'success' : 'warning');
+            tokenInput.value = '';
+            tokenInput.focus();
+        } catch (error) {
+            showMessage('Could not contact the attendance service. Check your connection and try again.', 'danger');
+        } finally {
+            busy = false;
+        }
+    }
+
+    tokenInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            submitScan(tokenInput.value.trim());
+        }
+    });
+
+    function stopCamera() {
+        scanning = false;
+        if (cameraStream) {
+            cameraStream.getTracks().forEach(track => track.stop());
+            cameraStream = null;
+        }
+        video.srcObject = null;
+        cameraContainer.hidden = true;
+    }
+
+    document.getElementById('stop_camera').addEventListener('click', stopCamera);
+    startButton.addEventListener('click', async () => {
+        if (!('BarcodeDetector' in window)) {
+            showMessage('Camera QR scanning is not supported in this browser. Use a connected QR scanner in the input field.', 'warning');
+            return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            showMessage('Camera access requires HTTPS or localhost. Use a connected QR scanner instead.', 'warning');
+            return;
+        }
+        try {
+            const detector = new BarcodeDetector({ formats: ['qr_code'] });
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: 'environment' }
+            });
+            video.srcObject = cameraStream;
+            cameraContainer.hidden = false;
+            scanning = true;
+            showMessage('Camera ready. Hold the student QR card in front of the camera.', 'info');
+            const scanFrame = async () => {
+                if (!scanning) return;
+                if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !busy) {
+                    try {
+                        const codes = await detector.detect(video);
+                        if (codes.length && codes[0].rawValue) {
+                            await submitScan(codes[0].rawValue);
+                            stopCamera();
+                            return;
+                        }
+                    } catch (error) {
+                        stopCamera();
+                        showMessage('The camera could not read this QR code. Try again or use a connected scanner.', 'danger');
+                        return;
+                    }
+                }
+                if (scanning) requestAnimationFrame(scanFrame);
+            };
+            requestAnimationFrame(scanFrame);
+        } catch (error) {
+            stopCamera();
+            showMessage('Camera access failed. Check browser permissions or use a connected QR scanner.', 'danger');
+        }
+    });
+})();
+</script>
+
+<hr>
+
 <!-- ================================================= -->
 <!-- ✅ ATTENDANCE RECORDS -->
 <!-- ================================================= -->

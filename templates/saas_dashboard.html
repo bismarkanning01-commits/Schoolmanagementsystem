@@ -367,6 +367,24 @@
                                         Dashboard
                                     </a>
                                     <a
+                                        href="{{ url_for('login', slug=school.slug) }}"
+                                        class="btn btn-sm btn-outline-success"
+                                        target="_blank"
+                                        rel="noopener"
+                                        title="Open this school's admin login"
+                                    >
+                                        <i class="bi bi-box-arrow-up-right"></i>
+                                        Admin Login
+                                    </a>
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm btn-outline-success copy-school-login"
+                                        data-school-login-url="{{ school_login_urls.get(school.id, '') }}"
+                                    >
+                                        <i class="bi bi-clipboard"></i>
+                                        Copy URL
+                                    </button>
+                                    <a
                                         href="{{ url_for('edit_school', school_id=school.id) }}"
                                         class="btn btn-sm btn-outline-secondary"
                                         title="Edit school"
@@ -521,6 +539,28 @@
     </footer>
 
 </div>
+
+<script>
+document.querySelectorAll('.copy-school-login').forEach(button => {
+    button.addEventListener('click', async () => {
+        const url = button.dataset.schoolLoginUrl;
+        if (!navigator.clipboard || !navigator.clipboard.writeText) {
+            window.prompt('Copy this school admin login URL:', url);
+            return;
+        }
+        try {
+            await navigator.clipboard.writeText(url);
+            const originalText = button.innerText;
+            button.innerText = 'Copied';
+            window.setTimeout(() => {
+                button.innerText = originalText;
+            }, 1500);
+        } catch (error) {
+            window.prompt('Copy this school admin login URL:', url);
+        }
+    });
+});
+</script>
 
 
 <script

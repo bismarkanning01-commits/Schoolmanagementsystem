@@ -8,6 +8,11 @@
     box-sizing: border-box;
 }
 
+:root {
+    --school-primary: #1e293b;
+    --school-accent: #2563eb;
+}
+
 body {
     background: #f4f6f9;
     font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -41,18 +46,19 @@ body {
 ========================================== */
 
 .sidebar {
-    width: 260px;
-    min-width: 260px;
-    height: 100vh;
+    width: 245px;
+    min-width: 245px;
+    height: auto;
+    max-height: 100vh;
 
     position: fixed;
     top: 0;
     left: 0;
 
-    background: linear-gradient(180deg, #1e293b, #172033);
+    background: linear-gradient(155deg, var(--school-primary), var(--school-accent));
 
     color: white;
-    padding: 20px;
+    padding: 16px;
 
     overflow-y: auto;
     z-index: 1000;
@@ -63,28 +69,28 @@ body {
 }
 
 .sidebar::-webkit-scrollbar-thumb {
-    background: #2563eb;
+    background: var(--school-accent);
     border-radius: 20px;
 }
 
 .logo {
     text-align: center;
-    margin-bottom: 25px;
+    margin-bottom: 10px;
 }
 
 .logo h3 {
     color: white;
-    font-size: 24px;
+    font-size: 21px;
     font-weight: 700;
 }
 
 .sidebar-heading {
-    color: #94a3b8;
+    color: rgba(255, 255, 255, .68);
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 1px;
-    margin-top: 20px;
-    margin-bottom: 30px;
+    margin-top: 10px;
+    margin-bottom: 4px;
     font-weight: bold;
 }
 
@@ -96,8 +102,8 @@ body {
     text-decoration: none;
     color: #cbd5e1;
 
-    padding: 12px 15px;
-    margin-bottom: 5px;
+    padding: 5px 10px;
+    margin-bottom: 1px;
 
     border-radius: 10px;
 
@@ -111,7 +117,7 @@ body {
 }
 
 .sidebar a.active {
-    background: #2563eb;
+    background: var(--school-accent);
     color: white;
 }
 
@@ -130,7 +136,7 @@ body {
 }
 
 .admin-box {
-    background: #2563eb;
+    background: var(--school-accent);
     padding: 12px;
     border-radius: 10px;
     text-align: center;
@@ -144,9 +150,9 @@ body {
 ========================================== */
 
 .sidebar-bottom {
-    margin-top: 30px;
+    margin-top: 12px;
     border-top: 1px solid rgba(255, 255, 255, .1);
-    padding-top: 20px;
+    padding-top: 10px;
 }
 
 .logout-btn {
@@ -159,7 +165,7 @@ body {
     text-align: center;
     text-decoration: none;
 
-    padding: 12px;
+    padding: 8px;
     border-radius: 10px;
 }
 
@@ -172,8 +178,8 @@ body {
 ========================================== */
 
 .main-content {
-    margin-left: 260px;
-    width: calc(100% - 260px);
+    margin-left: 245px;
+    width: calc(100% - 245px);
 
     min-height: 100vh;
 
@@ -184,13 +190,49 @@ body {
     display: block;
 }
 
+.bg-primary,
+.user-role {
+    background-color: var(--school-accent) !important;
+    border-color: var(--school-accent) !important;
+}
+
+.btn-primary {
+    --bs-btn-bg: var(--school-accent);
+    --bs-btn-border-color: var(--school-accent);
+    --bs-btn-hover-bg: var(--school-primary);
+    --bs-btn-hover-border-color: var(--school-primary);
+    --bs-btn-active-bg: var(--school-primary);
+    --bs-btn-active-border-color: var(--school-primary);
+}
+
+.btn-outline-primary {
+    --bs-btn-color: var(--school-accent);
+    --bs-btn-border-color: var(--school-accent);
+    --bs-btn-hover-bg: var(--school-accent);
+    --bs-btn-hover-border-color: var(--school-accent);
+    --bs-btn-active-bg: var(--school-primary);
+    --bs-btn-active-border-color: var(--school-primary);
+}
+
+.text-primary,
+.link-primary {
+    color: var(--school-accent) !important;
+}
+
+.border-primary {
+    border-color: var(--school-accent) !important;
+}
+
+.main-content a:not(.btn) {
+    color: var(--school-accent);
+}
+
 /* ==========================================
    TOPBAR
 ========================================== */
 
 
 .user-role {
-    background: #2563eb;
     color: white;
 
     padding: 6px 14px;
@@ -208,7 +250,8 @@ body {
 
     margin-bottom: 20px;
 
-    background: #fff;
+    background: linear-gradient(100deg, var(--school-primary), var(--school-accent));
+    color: white;
 
     padding: 15px 20px;
 
@@ -288,7 +331,7 @@ body {
 }
 
 .table th {
-    background: #1e293b;
+    background: var(--school-primary);
     color: white;
     text-align: center;
 }
@@ -328,8 +371,8 @@ form textarea {
 form input:focus,
 form select:focus,
 form textarea:focus {
-    border-color: #2563eb;
-    box-shadow: 0 0 5px rgba(37, 99, 235, .2);
+    border-color: var(--school-accent);
+    box-shadow: 0 0 0 2px var(--school-accent);
 }
 
 /* ==========================================
@@ -381,6 +424,7 @@ form textarea:focus {
     .sidebar {
         width: 100%;
         height: auto;
+        max-height: none;
         position: relative;
     }
 

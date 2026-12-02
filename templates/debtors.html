@@ -6,11 +6,44 @@
 
 <h2>⚠️ Debtors List</h2>
 
+<form method="GET" class="card p-3 mb-3 row g-2">
+  <div class="col-md-4">
+    <label class="form-label" for="class_id">Class</label>
+    <select id="class_id" name="class_id" class="form-select">
+      <option value="">All classes</option>
+      {% for classroom in classes %}
+      <option value="{{ classroom.id }}" {% if selected_class == classroom.id %}selected{% endif %}>{{ classroom.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="col-md-3">
+    <label class="form-label" for="term">Term</label>
+    <select id="term" name="term" class="form-select">
+      <option value="">All terms</option>
+      {% for term in ['Term 1', 'Term 2', 'Term 3'] %}
+      <option value="{{ term }}" {% if selected_term == term %}selected{% endif %}>{{ term }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="col-md-3">
+    <label class="form-label" for="academic_year">Academic year</label>
+    <select id="academic_year" name="academic_year" class="form-select">
+      <option value="">All years</option>
+      {% for year in years %}
+      <option value="{{ year }}" {% if selected_year == year %}selected{% endif %}>{{ year }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="col-md-2 d-flex align-items-end"><button class="btn btn-primary w-100">Filter</button></div>
+</form>
+
 <table class="table table-bordered">
   <thead class="table-dark">
     <tr>
       <th>Student</th>
+      <th>Class</th>
       <th>Outstanding Balance</th>
+      <th>Parent Reminder</th>
     </tr>
   </thead>
 
@@ -18,9 +51,18 @@
     {% for d in debtors %}
     <tr>
       <td>{{ d.student.name }}</td>
-      <td class="text-danger">GHS {{ d.balance }}</td>
+      <td>{{ d.student.classroom.name if d.student.classroom else '—' }}</td>
+      <td class="text-danger">GHS {{ '%.2f'|format(d.balance) }}</td>
+      <td>
+        <form method="POST" action="{{ url_for('send_fee_reminder', student_id=d.student.id, term=selected_term, academic_year=selected_year) }}">
+          <button class="btn btn-sm btn-outline-primary">Send SMS Reminder</button>
+        </form>
+      </td>
     </tr>
     {% endfor %}
+    {% if not debtors %}
+    <tr><td colspan="4" class="text-center text-muted">No outstanding balances for these filters.</td></tr>
+    {% endif %}
   </tbody>
 </table>
 

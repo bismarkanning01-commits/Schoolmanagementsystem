@@ -263,13 +263,20 @@
           </td>
 
           <td>
-            {% if inv.term %}
+            {% if inv.items %}
+              {% for item in inv.items %}
+              <small class="d-block">{{ item.description }}: GHS {{ "%.2f"|format(item.amount|float) }}</small>
+              {% endfor %}
+            {% elif inv.term %}
               <small class="d-block">Tuition: GHS {{ "%.2f"|format(inv.tuition_fee or 0) }}</small>
               <small class="d-block">Sports Levy: GHS {{ "%.2f"|format(inv.sports_fee or 0) }}</small>
               <small class="d-block">Library: GHS {{ "%.2f"|format(inv.library_fee or 0) }}</small>
               <small class="d-block">ICT: GHS {{ "%.2f"|format(inv.ict_fee or 0) }}</small>
             {% else %}
               <small class="text-muted">Item details unavailable</small>
+            {% endif %}
+            {% if inv.discount_amount and inv.discount_amount|float > 0 %}
+            <small class="d-block text-success">{{ inv.discount_label or 'Discount' }}: −GHS {{ "%.2f"|format(inv.discount_amount|float) }}</small>
             {% endif %}
           </td>
 
@@ -287,7 +294,11 @@
 
           <td>
 
-            {% if inv.status == 'Paid' %}
+            {% if inv.status == 'Cancelled' %}
+            <span class="badge bg-secondary">Cancelled</span>
+            {% elif inv.status == 'Waived' %}
+            <span class="badge bg-info text-dark">Waived</span>
+            {% elif inv.status == 'Paid' %}
 
             <span class="badge bg-success">
               Paid
@@ -313,10 +324,12 @@
 
             <div class="d-flex flex-wrap gap-2">
 
-              <a href="{{ url_for('delete_invoice', id=inv.id) }}" class="btn btn-danger btn-sm"
-                onclick="return confirm('Delete invoice permanently?');">
-                Delete
-              </a>
+              {% if current_user.role == 'admin' and inv.status != 'Cancelled' %}
+              <form method="POST" action="{{ url_for('delete_invoice', id=inv.id) }}"
+                onsubmit="return confirm('Cancel this invoice? The audit history will be retained.');">
+                <button type="submit" class="btn btn-outline-danger btn-sm">Cancel</button>
+              </form>
+              {% endif %}
 
             </div>
 

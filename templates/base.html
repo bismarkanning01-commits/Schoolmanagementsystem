@@ -16,6 +16,14 @@
 
     <!-- YOUR CSS (IMPORTANT FIX) -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    {% if school_theme %}
+    <style>
+        :root {
+            --school-primary: {{ school_theme.primary }};
+            --school-accent: {{ school_theme.accent }};
+        }
+    </style>
+    {% endif %}
 
     <!-- Favicon -->
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico') }}">
@@ -61,27 +69,27 @@
             
             <a href="{{ url_for('students') }}">Students</a>
             <a href="{{ url_for('admissions') }}">Admission Applications</a>
-            
             <a href="{{ url_for('manage_classes') }}">Classes</a>
-            
             <a href="{{ url_for('attendance_classes') }}">Attendance</a>
-
             <a href="{{ url_for('performance_classes') }}">Performance Records</a>
-            
-            <a href="{{ url_for('finance') }}">Finance</a>
+
+            <h6 class="sidebar-heading">FINANCE</h6>
+            <a href="{{ url_for('finance') }}">Finance Overview</a>
             <a href="{{ url_for('payment_system') }}">Payment System</a>
-            
             <a href="{{ url_for('manage_fees') }}">Set Term Fees</a>
-
-            <a href="{{ url_for('manage_academic_period') }}">Set Active Term &amp; Year</a>
-
-            <a href="{{ url_for('manage_school_logo') }}">School Logo</a>
-            
             <a href="{{ url_for('invoices') }}">Generate Invoice</a>
-            
+            <a href="{{ url_for('debtors') }}">Debtors</a>
             <a href="{{ url_for('expenses') }}">Expenses</a>
             <a href="{{ url_for('other_income') }}">Other Income</a>
-            
+            <a href="{{ url_for('finance_discounts') }}">Discounts &amp; Waivers</a>
+            <a href="{{ url_for('petty_cash') }}">Petty Cash</a>
+            <a href="{{ url_for('finance_budgets') }}">Term Budgets</a>
+            <a href="{{ url_for('finance_audit') }}">Finance Audit</a>
+
+            <h6 class="sidebar-heading">ADMINISTRATION</h6>
+
+            <a href="{{ url_for('manage_academic_period') }}">Set Active Term &amp; Year</a>
+            <a href="{{ url_for('manage_school_logo') }}">School Logo</a>
             <a href="{{ url_for('manage_staff') }}">
                 <i class="bi bi-person-badge-fill" aria-hidden="true"></i>
                 Manage Staff
@@ -118,14 +126,17 @@
             <a href="{{ url_for('accountant_dashboard') }}">Dashboard</a>
 
             <h6 class="sidebar-heading">FINANCE</h6>
-
-            <a href="{{ url_for('finance') }}">Finance</a>
+            <a href="{{ url_for('finance') }}">Finance Overview</a>
             <a href="{{ url_for('payment_system') }}">Payment System</a>
             <a href="{{ url_for('manage_fees') }}">Set Term Fees</a>
             <a href="{{ url_for('invoices') }}">Generate Invoice</a>
             <a href="{{ url_for('debtors') }}">Debtors</a>
             <a href="{{ url_for('expenses') }}">Expenses</a>
             <a href="{{ url_for('other_income') }}">Other Income</a>
+            <a href="{{ url_for('finance_discounts') }}">Discounts &amp; Waivers</a>
+            <a href="{{ url_for('petty_cash') }}">Petty Cash</a>
+            <a href="{{ url_for('finance_budgets') }}">Term Budgets</a>
+            <a href="{{ url_for('finance_audit') }}">Finance Audit</a>
             <a href="{{ url_for('change_password') }}">Change Password</a>
 
             <a href="{{ url_for('logout') }}">Logout</a>
@@ -196,7 +207,7 @@
     <div class="main-content">
 
         <!-- TOPBAR -->
-        <div class="d-flex justify-content-between align-items-center mb-3">
+        <div class="topbar d-flex justify-content-between align-items-center mb-3">
 
             <h5>Welcome, {{ session.get('user') }}</h5>
 

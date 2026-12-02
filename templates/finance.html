@@ -92,6 +92,10 @@
       <a href="{{ url_for('expenses') }}" class="btn btn-outline-danger">Expenses</a>
       <a href="{{ url_for('other_income') }}" class="btn btn-outline-success">Other Income</a>
       <a href="{{ url_for('finance_dashboard') }}" class="btn btn-outline-dark">Financial Reports</a>
+      <a href="{{ url_for('finance_discounts') }}" class="btn btn-outline-primary">Discounts &amp; Waivers</a>
+      <a href="{{ url_for('petty_cash') }}" class="btn btn-outline-warning">Petty Cash</a>
+      <a href="{{ url_for('finance_budgets') }}" class="btn btn-outline-info">Term Budgets</a>
+      <a href="{{ url_for('finance_audit') }}" class="btn btn-outline-dark">Audit Trail</a>
     </div>
   </div>
 </div>
@@ -140,7 +144,7 @@
       <label for="payment_method" class="form-label">Payment Method</label>
       <select id="payment_method" name="payment_method" class="form-select">
         <option value="">All methods</option>
-        {% for method in ['Cash', 'Momo', 'Bank'] %}
+        {% for method in ['Cash', 'Momo', 'Bank', 'Card'] %}
         <option value="{{ method }}" {% if selected_method == method %}selected{% endif %}>{{ method }}</option>
         {% endfor %}
       </select>

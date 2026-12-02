@@ -7,9 +7,10 @@
 <h2>💸 Expenses Management</h2>
 
 <!-- FORM -->
+{% if current_user.role == 'accountant' %}
 <div class="card p-3 mb-3">
-  <form method="POST" class="row g-2">
-    <div class="col">
+  <form method="POST" enctype="multipart/form-data" class="row g-2">
+    <div class="col-md-3">
       <input
         type="text"
         name="title"
@@ -18,31 +19,42 @@
         required
       />
     </div>
-
-    <div class="col">
+    <div class="col-md-2">
       <input
         type="number"
         name="amount"
         class="form-control"
         placeholder="Amount"
+        min="0.01"
+        step="0.01"
         required
       />
     </div>
 
-    <div class="col">
-      <select name="category" class="form-control">
-        <option>Salary</option>
-        <option>Utility</option>
-        <option>Maintenance</option>
-        <option>Transport</option>
+    <div class="col-md-2">
+      <select name="category" class="form-select" required>
+        {% for category in ['Salary', 'Electricity', 'Fuel', 'Stationery', 'Maintenance', 'Food', 'Transport', 'Other'] %}
+        <option>{{ category }}</option>
+        {% endfor %}
       </select>
     </div>
 
-    <div class="col">
-      <button class="btn btn-danger">Add Expense</button>
+    <div class="col-md-2">
+      <input name="received_by" class="form-control" maxlength="100" placeholder="Received by" required>
+    </div>
+    <div class="col-md-2">
+      <input type="file" name="receipt" class="form-control" accept=".pdf,.jpg,.jpeg,.png">
+      <small class="text-muted">Optional, max 5 MB</small>
+    </div>
+    <div class="col-md-1">
+      <button class="btn btn-danger">Submit</button>
     </div>
   </form>
+  <p class="small text-muted mb-0 mt-2">Submitted expenses remain out of reports until approved by a school administrator.</p>
 </div>
+{% else %}
+<div class="alert alert-info">Accountants submit expenses; school administrators review and approve them below.</div>
+{% endif %}
 
 <!-- TABLE -->
 <table class="table table-bordered">
@@ -51,7 +63,12 @@
       <th>Title</th>
       <th>Amount</th>
       <th>Category</th>
+      <th>Received By</th>
+      <th>Recorded By</th>
+      <th>Approved By</th>
       <th>Date</th>
+      <th>Status</th>
+      <th>Receipt / Review</th>
     </tr>
   </thead>
 
@@ -61,8 +78,27 @@
       <td>{{ e.title }}</td>
       <td>GHS {{ e.amount }}</td>
       <td>{{ e.category }}</td>
+      <td>{{ e.received_by or '—' }}</td>
+      <td>{{ e.recorder.username if e.recorder else '—' }}</td>
+      <td>{{ e.approver.username if e.approver else '—' }}</td>
       <td>{{ e.date_created.strftime('%Y-%m-%d') }}</td>
+      <td><span class="badge {% if e.status == 'Approved' %}bg-success{% elif e.status == 'Pending' %}bg-warning text-dark{% else %}bg-secondary{% endif %}">{{ e.status }}</span></td>
+      <td>
+        {% if e.receipt_path %}
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('finance_receipt_file', kind='expense', record_id=e.id) }}">View</a>
+        {% endif %}
+        {% if current_user.role == 'admin' and e.status == 'Pending' %}
+        <form method="POST" action="{{ url_for('review_expense', expense_id=e.id, action='approve') }}" class="d-inline">
+          <button class="btn btn-sm btn-success">Approve</button>
+        </form>
+        <form method="POST" action="{{ url_for('review_expense', expense_id=e.id, action='reject') }}" class="d-inline">
+          <button class="btn btn-sm btn-outline-danger">Reject</button>
+        </form>
+        {% endif %}
+      </td>
     </tr>
+    {% else %}
+    <tr><td colspan="10" class="text-center text-muted">No expenses recorded.</td></tr>
     {% endfor %}
   </tbody>
 </table>

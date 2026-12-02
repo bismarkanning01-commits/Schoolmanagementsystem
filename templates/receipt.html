@@ -23,17 +23,23 @@
 
 <table border="1" width="100%" cellpadding="5">
 <tr>
-    <th>No.</th>
-    <th>Amount</th>
-    <th>Status</th>
+    <th>Receipt No.</th>
+    <th>Date</th>
+    <th>Term / Year</th>
+    <th>Amount Received</th>
+    <th>Method</th>
 </tr>
 
-{% for inv in invoices %}
+{% for payment in payments %}
 <tr>
-    <td>{{ loop.index }}</td>
-    <td>{{ inv.amount }}</td>
-    <td>{{ inv.status }}</td>
+    <td>{{ payment.receipt_no or '—' }}</td>
+    <td>{{ payment.payment_date.strftime('%Y-%m-%d %H:%M') if payment.payment_date else '—' }}</td>
+    <td>{{ payment.invoice.term or '—' }} / {{ payment.invoice.academic_year or '—' }}</td>
+    <td>GHS {{ '%.2f'|format(payment.amount_paid|float) }}</td>
+    <td>{{ payment.method or 'Cash' }}</td>
 </tr>
+{% else %}
+<tr><td colspan="5">No payments have been recorded.</td></tr>
 {% endfor %}
 
 </table>

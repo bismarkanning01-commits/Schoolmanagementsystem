@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container py-4">
+  <div class="d-flex justify-content-between mb-3 d-print-none">
+    <a href="{{ url_for('payment_system') }}" class="btn btn-outline-secondary">Back</a>
+    <button class="btn btn-primary" onclick="window.print()">Print Receipt</button>
+  </div>
+  <div class="card mx-auto p-4" style="max-width:720px">
+    <h2 class="text-center">Payment Receipt</h2>
+    <p class="text-center text-muted">{{ payment.student.school.name if payment.student.school else 'School' }}</p>
+    <hr>
+    <dl class="row">
+      <dt class="col-sm-4">Receipt No.</dt><dd class="col-sm-8">{{ payment.receipt_no }}</dd>
+      <dt class="col-sm-4">Date</dt><dd class="col-sm-8">{{ payment.payment_date.strftime('%Y-%m-%d %H:%M') if payment.payment_date else '—' }}</dd>
+      <dt class="col-sm-4">Student</dt><dd class="col-sm-8">{{ payment.student.name }}</dd>
+      <dt class="col-sm-4">Admission No.</dt><dd class="col-sm-8">{{ payment.student.admission_no or '—' }}</dd>
+      <dt class="col-sm-4">Class</dt><dd class="col-sm-8">{{ payment.student.classroom.name if payment.student.classroom else '—' }}</dd>
+      <dt class="col-sm-4">Term / Year</dt><dd class="col-sm-8">{{ payment.invoice.term or '—' }} / {{ payment.invoice.academic_year or '—' }}</dd>
+      <dt class="col-sm-4">Amount Received</dt><dd class="col-sm-8">GH₵ {{ '%.2f'|format(payment.amount_paid|float) }}</dd>
+      <dt class="col-sm-4">Applied to invoice</dt><dd class="col-sm-8">GH₵ {{ '%.2f'|format((payment.amount_applied or 0)|float) }}</dd>
+      <dt class="col-sm-4">Credit carried forward</dt><dd class="col-sm-8">GH₵ {{ '%.2f'|format((payment.amount_paid|float - (payment.amount_applied or 0)|float)) }}</dd>
+      <dt class="col-sm-4">Invoice balance left</dt><dd class="col-sm-8">GH₵ {{ '%.2f'|format(balance) }}</dd>
+      <dt class="col-sm-4">Method</dt><dd class="col-sm-8">{{ payment.method }}</dd>
+    </dl>
+      <div class="text-center d-print-none">
+        <a class="btn btn-outline-primary" href="{{ url_for('payment_receipt_pdf', payment_id=payment.id) }}">Download PDF</a>
+      </div>
+    <p class="text-center mt-4 mb-0">Thank you for your payment.</p>
+  </div>
+</div>
+{% endblock %}

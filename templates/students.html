@@ -203,6 +203,13 @@
         </td>
 
         <td>
+          {% if session.get('role') == 'admin' or (
+            s.classroom and current_user in s.classroom.teachers
+          ) %}
+          <a href="{{ url_for('student_id_card', student_id=s.id) }}" class="btn btn-success btn-sm">
+            ID Card
+          </a>
+          {% endif %}
           <a href="{{ url_for('edit_student', id=s.id) }}" class="btn btn-warning btn-sm">
             Edit
           </a>
@@ -218,7 +225,7 @@
 
       {% else %}
       <tr>
-        <td colspan="6" class="text-center text-muted">
+        <td colspan="7" class="text-center text-muted">
           No students found
         </td>
       </tr>

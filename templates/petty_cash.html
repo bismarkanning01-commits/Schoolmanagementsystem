@@ -1,0 +1,75 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container py-3">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <div><h2>Petty Cash</h2><p class="text-muted">Transactions require administrator approval before changing the fund balance.</p></div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('finance') }}">Finance</a>
+  </div>
+  {% if not fund and current_user.role == 'admin' %}
+  <div class="card p-3 mb-4">
+    <h4>Create School Petty Cash Fund</h4>
+    <form method="POST" class="row g-2">
+      <input type="hidden" name="action" value="fund">
+      <div class="col-md-4"><input name="name" class="form-control" placeholder="Fund name" required></div>
+      <div class="col-md-4"><input name="custodian" class="form-control" placeholder="Custodian" required></div>
+      <div class="col-md-2"><input name="opening_balance" type="number" class="form-control" min="0" step="0.01" value="0" required></div>
+      <div class="col-md-2"><button class="btn btn-primary">Create Fund</button></div>
+    </form>
+  </div>
+  {% elif not fund %}
+  <div class="alert alert-info">A school administrator must create the petty cash fund before accountants can submit transactions.</div>
+  {% endif %}
+  {% if fund %}
+  <div class="row g-3 mb-4">
+    <div class="col-md-6"><div class="card p-3"><div class="text-muted">Fund / Custodian</div><strong>{{ fund.name }} — {{ fund.custodian }}</strong></div></div>
+    <div class="col-md-6"><div class="card p-3"><div class="text-muted">Approved Available Balance</div><strong>GH₵ {{ '%.2f'|format(balance|float) }}</strong></div></div>
+  </div>
+  {% if current_user.role == 'accountant' %}
+  <div class="card p-3 mb-4">
+    <h4>Record Transaction</h4>
+    <form method="POST" enctype="multipart/form-data" class="row g-2">
+      <input type="hidden" name="action" value="entry">
+      <div class="col-md-2"><select name="transaction_type" class="form-select" required><option value="Expense">Expense</option><option value="Replenishment">Replenishment</option></select></div>
+      <div class="col-md-2"><input name="category" class="form-control" placeholder="Category" required></div>
+      <div class="col-md-3"><input name="description" class="form-control" placeholder="Description" required></div>
+      <div class="col-md-2"><input name="amount" type="number" class="form-control" min="0.01" step="0.01" placeholder="Amount" required></div>
+      <div class="col-md-2"><input name="receipt" type="file" class="form-control" accept=".pdf,.jpg,.jpeg,.png"></div>
+      <div class="col-md-1"><button class="btn btn-primary">Submit</button></div>
+    </form>
+  </div>
+  {% else %}
+  <div class="alert alert-info">Accountants submit petty cash transactions; school administrators approve them below.</div>
+  {% endif %}
+  {% endif %}
+  <div class="card p-3">
+    <h4>Transaction History</h4>
+    <div class="table-responsive">
+      <table class="table table-striped align-middle">
+        <thead><tr><th>Date</th><th>Type</th><th>Category / Description</th><th>Amount</th><th>Recorded By</th><th>Approved By</th><th>Status</th><th>Receipt / Review</th></tr></thead>
+        <tbody>
+          {% for entry in entries %}
+          <tr>
+            <td>{{ entry.transaction_date.strftime('%Y-%m-%d') if entry.transaction_date else '—' }}</td>
+            <td>{{ entry.transaction_type }}</td>
+            <td>{{ entry.category }}<br><small class="text-muted">{{ entry.description }}</small></td>
+            <td>GH₵ {{ '%.2f'|format(entry.amount|float) }}</td>
+            <td>{{ entry.recorder.username if entry.recorder else '—' }}</td>
+            <td>{{ entry.approver.username if entry.approver else '—' }}</td>
+            <td>{{ entry.status }}</td>
+            <td>
+              {% if entry.receipt_path %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('finance_receipt_file', kind='petty-cash', record_id=entry.id) }}">Receipt</a>{% endif %}
+              {% if current_user.role == 'admin' and entry.status == 'Pending' %}
+              <form method="POST" action="{{ url_for('review_petty_cash', entry_id=entry.id, action='approve') }}" class="d-inline"><button class="btn btn-sm btn-success">Approve</button></form>
+              <form method="POST" action="{{ url_for('review_petty_cash', entry_id=entry.id, action='reject') }}" class="d-inline"><button class="btn btn-sm btn-outline-danger">Reject</button></form>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="8" class="text-center text-muted">No petty cash transactions.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

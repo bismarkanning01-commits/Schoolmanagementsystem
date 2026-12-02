@@ -1,4 +1,4 @@
-from flask import Flask, current_app, render_template, request, redirect, url_for, session, flash
+from flask import Flask, abort, current_app, g, jsonify, render_template, request, redirect, url_for, session, flash
 from flask_login import (LoginManager,login_user,login_required,logout_user,current_user,UserMixin)
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -14,9 +14,10 @@ import smtplib
 import threading
 import webbrowser
 from datetime import datetime, timedelta
-from sqlalchemy import func, inspect, or_, text
+from sqlalchemy import UniqueConstraint, func, inspect, or_, text
 from sqlalchemy.exc import SQLAlchemyError
 from datetime import date
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from reportlab.pdfgen import canvas
 from download_report import (
     report_bp,
@@ -53,6 +54,9 @@ from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from itsdangerous import BadSignature, URLSafeSerializer
+import qrcode
+from qrcode.image.svg import SvgPathImage
 
 #from sms_service import send_sms
 
@@ -91,6 +95,23 @@ migrate = Migrate(app, db)
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
+
+
+@app.context_processor
+def inject_school_theme():
+    if not current_user.is_authenticated or not current_user.school_id:
+        return {}
+
+    return {'school_theme': _school_theme_for_id(current_user.school_id)}
+
+
+def _school_theme_for_id(school_id):
+    hue = ((school_id - 1) * 137.508) % 360
+    return {
+        'primary': f'hsl({hue:.1f} 58% 30%)',
+        'accent': f'hsl({hue:.1f} 65% 28%)'
+    }
+
 
 # =========================
 # PHONE FORMAT
@@ -391,9 +412,13 @@ teacher_class = db.Table(
 # ==================================================
 class School(db.Model):
     __tablename__ = 'schools'
+    __table_args__ = (
+        UniqueConstraint('slug', name='uq_schools_slug'),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(150))
+    slug = db.Column(db.String(80), nullable=True)
     address = db.Column(db.String(200))
     
     subscription_status = db.Column(db.String(50), default="active")
@@ -836,10 +861,17 @@ class Invoice(db.Model):
         back_populates='invoice',
         cascade='all, delete-orphan'
     )
+    items = db.relationship(
+        'InvoiceItem',
+        back_populates='invoice',
+        cascade='all, delete-orphan'
+    )
 
     amount = db.Column(db.Float, nullable=False)
     status = db.Column(db.String(20), default='Pending')
     partial_paid = db.Column(db.Float, default=0)
+    discount_amount = db.Column(db.Numeric(10, 2), nullable=False, default=0)
+    discount_label = db.Column(db.String(120))
     term = db.Column(db.String(50))
     academic_year = db.Column(db.String(20))
     tuition_fee = db.Column(db.Float, nullable=False, default=0)
@@ -869,6 +901,15 @@ class Expense(db.Model):
     date_created = db.Column(db.DateTime, default=datetime.utcnow)
 
     school_id = db.Column(db.Integer, db.ForeignKey('schools.id'))
+    status = db.Column(db.String(20), nullable=False, default='Pending')
+    recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    approved_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    received_by = db.Column(db.String(100))
+    receipt_path = db.Column(db.String(255))
+    term = db.Column(db.String(50))
+    academic_year = db.Column(db.String(20))
+    recorder = db.relationship('User', foreign_keys=[recorded_by])
+    approver = db.relationship('User', foreign_keys=[approved_by])
 
 
 class OtherIncome(db.Model):
@@ -885,6 +926,8 @@ class OtherIncome(db.Model):
     remarks = db.Column(db.Text)
     recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
     school_id = db.Column(db.Integer, db.ForeignKey('schools.id'), nullable=False)
+    term = db.Column(db.String(50))
+    academic_year = db.Column(db.String(20))
 
 
 # ==================================================
@@ -892,6 +935,9 @@ class OtherIncome(db.Model):
 # ==================================================
 class Payment(db.Model):
     __tablename__ = 'payments'
+    __table_args__ = (
+        db.UniqueConstraint('receipt_no', name='uq_payment_receipt_no'),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
 
@@ -911,6 +957,11 @@ class Payment(db.Model):
         db.Numeric(10, 2),
         nullable=False
     )
+    amount_applied = db.Column(db.Numeric(10, 2))
+    balance_after = db.Column(db.Numeric(10, 2))
+    receipt_no = db.Column(db.String(40))
+    school_id = db.Column(db.Integer, db.ForeignKey('schools.id'))
+    recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
 
     method = db.Column(
         db.String(50),
@@ -995,6 +1046,145 @@ class TermFeeSchedule(db.Model):
     classroom = db.relationship('SchoolClass')
 
 
+class FeeCategory(db.Model):
+    __tablename__ = 'fee_categories'
+    __table_args__ = (
+        db.UniqueConstraint('school_id', 'name', name='uq_fee_category_school_name'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    school_id = db.Column(db.Integer, db.ForeignKey('schools.id'), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class TermFeeItem(db.Model):
+    __tablename__ = 'term_fee_items'
+    __table_args__ = (
+        db.UniqueConstraint(
+            'class_id', 'fee_category_id', 'term', 'academic_year',
+            name='uq_term_fee_item_period'
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    class_id = db.Column(db.Integer, db.ForeignKey('classes.id'), nullable=False)
+    fee_category_id = db.Column(
+        db.Integer, db.ForeignKey('fee_categories.id'), nullable=False
+    )
+    term = db.Column(db.String(50), nullable=False)
+    academic_year = db.Column(db.String(20), nullable=False)
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    classroom = db.relationship('SchoolClass')
+    category = db.relationship('FeeCategory')
+
+
+class InvoiceItem(db.Model):
+    __tablename__ = 'invoice_items'
+
+    id = db.Column(db.Integer, primary_key=True)
+    invoice_id = db.Column(db.Integer, db.ForeignKey('invoices.id'), nullable=False)
+    description = db.Column(db.String(100), nullable=False)
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    invoice = db.relationship('Invoice', back_populates='items')
+
+
+class StudentDiscount(db.Model):
+    __tablename__ = 'student_discounts'
+
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer, db.ForeignKey('students.id'), nullable=False)
+    name = db.Column(db.String(120), nullable=False)
+    discount_type = db.Column(db.String(20), nullable=False)
+    value = db.Column(db.Numeric(10, 2), nullable=False)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    student = db.relationship('Student')
+
+
+class StudentCreditTransaction(db.Model):
+    __tablename__ = 'student_credit_transactions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer, db.ForeignKey('students.id'), nullable=False)
+    invoice_id = db.Column(db.Integer, db.ForeignKey('invoices.id'))
+    payment_id = db.Column(db.Integer, db.ForeignKey('payments.id'))
+    transaction_type = db.Column(db.String(20), nullable=False)
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    student = db.relationship('Student')
+
+
+class FinanceAuditLog(db.Model):
+    __tablename__ = 'finance_audit_logs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    school_id = db.Column(db.Integer, db.ForeignKey('schools.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    action = db.Column(db.String(40), nullable=False)
+    entity_type = db.Column(db.String(50), nullable=False)
+    entity_id = db.Column(db.Integer)
+    details = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    user = db.relationship('User')
+
+
+class PettyCashFund(db.Model):
+    __tablename__ = 'petty_cash_funds'
+    __table_args__ = (
+        db.UniqueConstraint('school_id', name='uq_petty_cash_fund_school'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    school_id = db.Column(db.Integer, db.ForeignKey('schools.id'), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    custodian = db.Column(db.String(100), nullable=False)
+    opening_balance = db.Column(db.Numeric(10, 2), nullable=False, default=0)
+
+
+class PettyCashEntry(db.Model):
+    __tablename__ = 'petty_cash_entries'
+
+    id = db.Column(db.Integer, primary_key=True)
+    fund_id = db.Column(db.Integer, db.ForeignKey('petty_cash_funds.id'), nullable=False)
+    transaction_type = db.Column(db.String(20), nullable=False)
+    category = db.Column(db.String(100), nullable=False)
+    description = db.Column(db.String(255), nullable=False)
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    receipt_path = db.Column(db.String(255))
+    status = db.Column(db.String(20), nullable=False, default='Pending')
+    recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    approved_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    transaction_date = db.Column(db.DateTime, default=datetime.utcnow)
+    term = db.Column(db.String(50))
+    academic_year = db.Column(db.String(20))
+    fund = db.relationship('PettyCashFund')
+    recorder = db.relationship('User', foreign_keys=[recorded_by])
+    approver = db.relationship('User', foreign_keys=[approved_by])
+
+
+class FinanceBudget(db.Model):
+    __tablename__ = 'finance_budgets'
+    __table_args__ = (
+        db.UniqueConstraint(
+            'school_id', 'category', 'term', 'academic_year',
+            name='uq_finance_budget_period'
+        ),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    school_id = db.Column(db.Integer, db.ForeignKey('schools.id'), nullable=False)
+    category = db.Column(db.String(100), nullable=False)
+    term = db.Column(db.String(50), nullable=False)
+    academic_year = db.Column(db.String(20), nullable=False)
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    recorded_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
 class ReportCard(db.Model):
     __tablename__ = "report_cards"
 
@@ -1047,6 +1237,63 @@ def _school_admission_prefix(school_name: str) -> str:
         for part in re.findall(r'[A-Za-z0-9]+', school_name or '')
     ).upper()[:10]
     return initials or 'SCH'
+
+
+def _school_slug_base(school_name: str) -> str:
+    slug = re.sub(r'[^a-z0-9]+', '-', (school_name or '').lower()).strip('-')
+    return slug[:60].strip('-') or 'school'
+
+
+def _unique_school_slug(school_name: str, exclude_school_id=None) -> str:
+    base_slug = _school_slug_base(school_name)
+    slug = base_slug
+    suffix = 2
+    while True:
+        query = School.query.filter_by(slug=slug)
+        if exclude_school_id is not None:
+            query = query.filter(School.id != exclude_school_id)
+        if query.first() is None:
+            return slug
+        suffix_text = f"-{suffix}"
+        slug = f"{base_slug[:80 - len(suffix_text)]}{suffix_text}"
+        suffix += 1
+
+
+def _school_admin_login_url(school) -> str:
+    path = url_for('login', slug=school.slug)
+    base_url = current_app.config.get('APP_BASE_URL', '').rstrip('/')
+    if not base_url:
+        vercel_host = (
+            os.environ.get('VERCEL_PROJECT_PRODUCTION_URL')
+            or os.environ.get('VERCEL_URL')
+        )
+        if vercel_host:
+            base_url = f"https://{vercel_host.rstrip('/')}"
+    if base_url:
+        return f"{base_url}{path}"
+    return url_for('login', slug=school.slug, _external=True)
+
+
+def _assign_student_admission_no(student):
+    if student.admission_no:
+        return student.admission_no
+
+    school_name = student.school.name if student.school else "School"
+    prefix = _school_admission_prefix(school_name)
+    sequence = student.id
+    while True:
+        admission_no = f"{prefix}-{sequence:05d}"
+        existing_student = Student.query.filter(
+            Student.admission_no == admission_no,
+            Student.id != student.id
+        ).first()
+        existing_application = AdmissionApplication.query.filter_by(
+            admission_no=admission_no
+        ).first()
+        if existing_student is None and existing_application is None:
+            student.admission_no = admission_no
+            return admission_no
+        sequence += 1
 
 
 @app.route('/admission-portal', methods=['GET', 'POST'])
@@ -1289,12 +1536,28 @@ def review_admission(application_id, action):
         application.reviewed_at = datetime.utcnow()
         db.session.flush()
         application.student_id = student.id
+        active_period = _active_finance_period(current_user.school_id)
+        auto_invoice = None
+        if active_period:
+            auto_invoice = _create_student_invoice(
+                student,
+                active_period.term,
+                active_period.academic_year
+            )
         db.session.commit()
 
         flash(
             f"Admission approved. Student ID: {student.admission_no}.",
             "success"
         )
+        if active_period and auto_invoice:
+            flash("An invoice for the active term was generated.", "success")
+        elif active_period:
+            flash(
+                "Admission was approved, but no invoice was generated. "
+                "Check the class fee schedule for the active term.",
+                "warning"
+            )
         if student.parent_phone:
             sent, reason = _notify_parent(
                 student,
@@ -1321,30 +1584,150 @@ def review_admission(application_id, action):
 from werkzeug.security import generate_password_hash
 
 
+def _money(value):
+    amount = Decimal(str(value or 0))
+    if not amount.is_finite():
+        raise InvalidOperation
+    return amount.quantize(
+        Decimal("0.01"),
+        rounding=ROUND_HALF_UP
+    )
+
+
 def _ensure_invoice_schema():
-    """Add invoice columns introduced after existing databases were created."""
-    invoice_columns = {
-        column["name"]
-        for column in inspect(db.engine).get_columns("invoices")
+    """Add finance columns introduced after existing databases were created."""
+    table_columns = {
+        table: {column["name"] for column in inspect(db.engine).get_columns(table)}
+        for table in ("invoices", "payments", "expenses", "other_income")
     }
     missing_columns = {
+        "invoices": {
         "term": "VARCHAR(50) NULL",
         "academic_year": "VARCHAR(20) NULL",
         "tuition_fee": "FLOAT NOT NULL DEFAULT 0",
         "sports_fee": "FLOAT NOT NULL DEFAULT 0",
         "library_fee": "FLOAT NOT NULL DEFAULT 0",
         "ict_fee": "FLOAT NOT NULL DEFAULT 0",
+            "discount_amount": "NUMERIC(10, 2) NOT NULL DEFAULT 0",
+            "discount_label": "VARCHAR(120) NULL",
+        },
+        "payments": {
+            "amount_applied": "NUMERIC(10, 2) NULL",
+            "balance_after": "NUMERIC(10, 2) NULL",
+            "receipt_no": "VARCHAR(40) NULL",
+            "school_id": "INTEGER NULL",
+            "recorded_by": "INTEGER NULL",
+        },
+        "expenses": {
+            "status": "VARCHAR(20) NOT NULL DEFAULT 'Approved'",
+            "recorded_by": "INTEGER NULL",
+            "approved_by": "INTEGER NULL",
+            "received_by": "VARCHAR(100) NULL",
+            "receipt_path": "VARCHAR(255) NULL",
+            "term": "VARCHAR(50) NULL",
+            "academic_year": "VARCHAR(20) NULL",
+        },
+        "other_income": {
+            "term": "VARCHAR(50) NULL",
+            "academic_year": "VARCHAR(20) NULL",
+        },
     }
 
     with db.engine.begin() as connection:
-        for column_name, definition in missing_columns.items():
-            if column_name not in invoice_columns:
-                connection.execute(
-                    text(
-                        f"ALTER TABLE invoices ADD COLUMN "
-                        f"{column_name} {definition}"
+        for table, columns in missing_columns.items():
+            for column_name, definition in columns.items():
+                if column_name not in table_columns[table]:
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {table} ADD COLUMN "
+                            f"{column_name} {definition}"
+                        )
                     )
+
+    payments_to_backfill = Payment.query.filter(or_(
+        Payment.amount_applied.is_(None),
+        Payment.receipt_no.is_(None),
+        Payment.school_id.is_(None)
+    )).all()
+    for payment in payments_to_backfill:
+        if payment.amount_applied is None:
+            payment.amount_applied = payment.amount_paid
+        if not payment.receipt_no:
+            payment.receipt_no = f"LEGACY-{payment.id:08d}"
+        if payment.school_id is None and payment.student:
+            payment.school_id = payment.student.school_id
+        db.session.add(payment)
+
+    invoice_ids_missing_balance = [
+        invoice_id for (invoice_id,) in db.session.query(
+            Payment.invoice_id
+        ).filter(
+            Payment.balance_after.is_(None)
+        ).distinct().all()
+    ]
+    for invoice_id in invoice_ids_missing_balance:
+        invoice = db.session.get(Invoice, invoice_id)
+        if invoice is None:
+            continue
+        cumulative_applied = Decimal("0.00")
+        invoice_payments = Payment.query.filter_by(
+            invoice_id=invoice_id
+        ).order_by(
+            Payment.payment_date,
+            Payment.id
+        ).all()
+        for payment in invoice_payments:
+            cumulative_applied += _money(
+                payment.amount_applied
+                if payment.amount_applied is not None
+                else payment.amount_paid
+            )
+            payment.balance_after = max(
+                _money(invoice.amount) - cumulative_applied,
+                Decimal("0.00")
+            )
+            db.session.add(payment)
+    db.session.commit()
+    with db.engine.begin() as connection:
+        connection.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_receipt_no "
+            "ON payments (receipt_no)"
+        ))
+
+
+def _ensure_school_slug_schema():
+    school_columns = {
+        column["name"]
+        for column in inspect(db.engine).get_columns("schools")
+    }
+    if "slug" not in school_columns:
+        with db.engine.begin() as connection:
+            connection.execute(
+                text("ALTER TABLE schools ADD COLUMN slug VARCHAR(80) NULL")
+            )
+
+    for school in School.query.order_by(School.id.asc()).all():
+        if not school.slug:
+            school.slug = _unique_school_slug(school.name)
+    db.session.commit()
+
+    inspector = inspect(db.engine)
+    has_constraint = any(
+        constraint.get("name") == "uq_schools_slug"
+        for constraint in inspector.get_unique_constraints("schools")
+    )
+    has_index = any(
+        index.get("name") == "uq_schools_slug"
+        for index in inspector.get_indexes("schools")
+    )
+    if not has_constraint and not has_index:
+        with db.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX uq_schools_slug "
+                    "ON schools (slug)"
                 )
+            )
 
 
 def _ensure_student_parent_phone_schema():
@@ -1531,6 +1914,7 @@ def _ensure_super_admin_account():
 with app.app_context():
 
     db.create_all()
+    _ensure_school_slug_schema()
     _ensure_invoice_schema()
     _ensure_student_parent_phone_schema()
     _ensure_admission_application_photo_schema()
@@ -1540,6 +1924,9 @@ with app.app_context():
     if not schools:
         default_school = School(
             name=app.config.get("REPORT_SCHOOL_NAME") or "My School",
+            slug=_unique_school_slug(
+                app.config.get("REPORT_SCHOOL_NAME") or "My School"
+            ),
             address=app.config.get("REPORT_SCHOOL_ADDRESS")
         )
         db.session.add(default_school)
@@ -2140,7 +2527,18 @@ def reset_user_password(user_id):
 # LOGIN
 # =========================
 @app.route('/login', methods=['GET', 'POST'])
-def login():
+@app.route('/school/<slug>/login', methods=['GET', 'POST'])
+def login(slug=None):
+    login_school = (
+        School.query.filter_by(slug=slug).first_or_404()
+        if slug
+        else None
+    )
+    login_path = (
+        url_for('login', slug=login_school.slug)
+        if login_school
+        else url_for('login')
+    )
 
     if request.method == 'POST':
 
@@ -2150,11 +2548,12 @@ def login():
 
         if not email:
             flash("Enter a valid email address.", "danger")
-            return redirect(url_for('login'))
+            return redirect(login_path)
 
-        user = User.query.filter_by(
-            username=username
-        ).first()
+        user_query = User.query.filter_by(username=username)
+        if login_school:
+            user_query = user_query.filter_by(school_id=login_school.id)
+        user = user_query.first()
 
         # USER NOT FOUND
         if not user:
@@ -2164,9 +2563,7 @@ def login():
                 "danger"
             )
 
-            return redirect(
-                url_for('login')
-            )
+            return redirect(login_path)
 
         # WRONG PASSWORD
         if not check_password_hash(
@@ -2179,18 +2576,16 @@ def login():
                 "danger"
             )
 
-            return redirect(
-                url_for('login')
-            )
+            return redirect(login_path)
 
         if user.email:
             if user.email.strip().lower() != email:
                 flash("Email address does not match this account.", "danger")
-                return redirect(url_for('login'))
+                return redirect(login_path)
         else:
             if _email_in_use(email):
                 flash("That email address is already in use.", "danger")
-                return redirect(url_for('login'))
+                return redirect(login_path)
             user.email = email
             try:
                 db.session.commit()
@@ -2203,7 +2598,7 @@ def login():
                     "Your email could not be saved. Please try again.",
                     "danger"
                 )
-                return redirect(url_for('login'))
+                return redirect(login_path)
 
         # LOGIN USER
         login_user(user)
@@ -2273,11 +2668,18 @@ def login():
             logout_user()
 
             return redirect(
-                url_for('login')
+                login_path
             )
 
     return render_template(
-        'login.html'
+        'login.html',
+        login_path=login_path,
+        login_school=login_school,
+        school_theme=(
+            _school_theme_for_id(login_school.id)
+            if login_school
+            else None
+        )
     )
 # =========================
 # CHANGE PASSWORD
@@ -2537,6 +2939,7 @@ def register_school():
 
         school = School(
             name=school_name,
+            slug=_unique_school_slug(school_name),
             address=address or None,
             plan=plan,
             subscription_status='active'
@@ -2564,13 +2967,26 @@ def register_school():
             )
             return render_template('register_school.html', form=request.form)
 
-        flash(
-            f"{school.name} and its school admin account were registered.",
-            "success"
+        return redirect(
+            url_for('school_creation_success', school_id=school.id)
         )
-        return redirect(url_for('saas_dashboard'))
 
     return render_template('register_school.html', form={})
+
+
+@app.route('/schools/<int:school_id>/created')
+@login_required
+def school_creation_success(school_id):
+    if session.get('role') != 'super_admin':
+        return redirect(url_for('login'))
+
+    school = School.query.get_or_404(school_id)
+    return render_template(
+        'register_school.html',
+        form={},
+        created_school=school,
+        school_login_url=_school_admin_login_url(school)
+    )
 
 
 @app.route('/schools/<int:school_id>/edit', methods=['GET', 'POST'])
@@ -2842,6 +3258,10 @@ def saas_dashboard():
         # School information
         schools=schools,
         school_admins=school_admins,
+        school_login_urls={
+            school.id: _school_admin_login_url(school)
+            for school in schools
+        },
 
         # System statistics
         total_users=total_users,
@@ -4237,31 +4657,44 @@ def notify_parent(student_id):
 @login_required
 @role_required('accountant', 'admin')
 def accountant_dashboard():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+    school_id = current_user.school_id
 
     # =========================
     # GET ALL INVOICES
     # =========================
-    all_invoices = Invoice.query.all()
+    all_invoices = Invoice.query.join(Student).filter(
+        Student.school_id == school_id,
+        Invoice.status != 'Cancelled'
+    ).all()
 
     # =========================
     # TOTAL INCOME
     # =========================
-    total_income = 0
-
-    for inv in all_invoices:
-
-        paid = inv.partial_paid or 0
-
-        total_income += paid
+    total_income = float(db.session.query(
+        func.sum(Payment.amount_paid)
+    ).join(Student, Student.id == Payment.student_id).filter(
+        Student.school_id == school_id
+    ).scalar() or 0)
 
     # =========================
     # TOTAL EXPENSES
     # =========================
-    all_expenses = Expense.query.all()
+    all_expenses = Expense.query.filter_by(
+        school_id=school_id,
+        status='Approved'
+    ).all()
 
-    total_expense = sum(
-        e.amount or 0 for e in all_expenses
-    )
+    total_expense = sum(float(e.amount or 0) for e in all_expenses)
+    total_expense += float(db.session.query(
+        func.sum(PettyCashEntry.amount)
+    ).join(PettyCashFund).filter(
+        PettyCashFund.school_id == school_id,
+        PettyCashEntry.status == 'Approved',
+        PettyCashEntry.transaction_type == 'Expense'
+    ).scalar() or 0)
 
     # =========================
     # PROFIT / LOSS
@@ -4283,7 +4716,9 @@ def accountant_dashboard():
     # =========================
     # RECENT PAYMENTS
     # =========================
-    recent_invoices = Invoice.query.order_by(
+    recent_invoices = Invoice.query.join(Student).filter(
+        Student.school_id == school_id
+    ).order_by(
         Invoice.date_created.desc()
     ).limit(5).all()
 
@@ -4292,13 +4727,13 @@ def accountant_dashboard():
     # =========================
     debtors = []
 
-    students = Student.query.all()
+    students = Student.query.filter_by(school_id=school_id).all()
 
     for student in students:
 
         student_invoices = Invoice.query.filter_by(
             student_id=student.id
-        ).all()
+        ).filter(Invoice.status != 'Cancelled').all()
 
         balance = 0
 
@@ -4306,7 +4741,7 @@ def accountant_dashboard():
 
             paid = inv.partial_paid or 0
 
-            invoice_balance = inv.amount - paid
+            invoice_balance = max(inv.amount - paid, 0)
 
             balance += invoice_balance
 
@@ -4351,6 +4786,38 @@ def accountant_dashboard():
         debtors=debtors
     )
 
+def _save_finance_receipt(uploaded_file):
+    if uploaded_file is None or not uploaded_file.filename:
+        return None
+    extension = os.path.splitext(uploaded_file.filename)[1].lower()
+    if extension not in {'.pdf', '.jpg', '.jpeg', '.png'}:
+        raise ValueError("Attach a PDF, JPG, or PNG receipt.")
+    content = uploaded_file.read(5 * 1024 * 1024 + 1)
+    if len(content) > 5 * 1024 * 1024:
+        raise ValueError("Receipt files must be 5 MB or smaller.")
+    if extension == '.pdf':
+        if not content.startswith(b'%PDF-'):
+            raise ValueError("The uploaded file is not a valid PDF.")
+    else:
+        try:
+            image = Image.open(io.BytesIO(content))
+            if image.width * image.height > 25_000_000:
+                raise ValueError("Receipt images must be 25 megapixels or smaller.")
+            image.verify()
+            expected = 'JPEG' if extension in {'.jpg', '.jpeg'} else 'PNG'
+            if image.format != expected:
+                raise ValueError("The receipt image type does not match its file extension.")
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            raise ValueError("The uploaded receipt image is invalid.")
+
+    filename = f"{uuid.uuid4().hex}{extension}"
+    receipt_dir = os.path.join(current_app.instance_path, 'finance_receipts')
+    os.makedirs(receipt_dir, exist_ok=True)
+    with open(os.path.join(receipt_dir, filename), 'wb') as receipt_file:
+        receipt_file.write(content)
+    return filename
+
+
 @app.route('/expenses', methods=['GET', 'POST'])
 @login_required
 @role_required('accountant', 'admin')
@@ -4360,33 +4827,60 @@ def expenses():
         return school_redirect
 
     if request.method == 'POST':
+        if current_user.role != 'accountant':
+            abort(403)
         try:
-            amount = float(request.form.get('amount', ''))
-        except (TypeError, ValueError):
+            amount = _money(request.form.get('amount', ''))
+        except (InvalidOperation, TypeError, ValueError):
             flash("Enter a valid expense amount.", "warning")
             return redirect(url_for('expenses'))
 
-        if not math.isfinite(amount) or amount <= 0:
+        if amount <= 0:
             flash("Expense amount must be greater than zero.", "warning")
             return redirect(url_for('expenses'))
 
         title = (request.form.get('title') or '').strip()
         category = (request.form.get('category') or '').strip()
-        if not title or not category:
-            flash("Enter an expense title and category.", "warning")
+        received_by = (request.form.get('received_by') or '').strip()
+        if not title or not category or not received_by:
+            flash("Enter an expense title, category, and recipient.", "warning")
             return redirect(url_for('expenses'))
 
+        try:
+            receipt_path = _save_finance_receipt(
+                request.files.get('receipt')
+            )
+        except ValueError as error:
+            flash(str(error), "warning")
+            return redirect(url_for('expenses'))
+        except OSError:
+            current_app.logger.exception("Could not save an expense receipt.")
+            flash("The expense receipt could not be saved. Please try again.", "danger")
+            return redirect(url_for('expenses'))
+
+        active_period = _active_finance_period(current_user.school_id)
         expense = Expense(
             title=title,
-            amount=amount,
+            amount=float(amount),
             category=category,
-            school_id=current_user.school_id
+            school_id=current_user.school_id,
+            status='Pending',
+            recorded_by=current_user.id,
+            received_by=received_by[:100],
+            receipt_path=receipt_path,
+            term=active_period.term if active_period else None,
+            academic_year=active_period.academic_year if active_period else None
         )
 
         db.session.add(expense)
+        db.session.flush()
+        _finance_audit(
+            "submitted", "expense", expense.id,
+            f"{expense.title}: GHS {amount} ({expense.category})"
+        )
         db.session.commit()
 
-        flash("Expense added successfully")
+        flash("Expense submitted for school administrator approval.", "success")
 
         return redirect(url_for('expenses'))
 
@@ -4395,6 +4889,312 @@ def expenses():
     ).order_by(Expense.date_created.desc()).all()
 
     return render_template('expenses.html', expenses=all_expenses)
+
+
+@app.route('/expenses/<int:expense_id>/<action>', methods=['POST'])
+@login_required
+@role_required('admin')
+def review_expense(expense_id, action):
+    if action not in {'approve', 'reject'}:
+        abort(404)
+    expense = Expense.query.filter_by(
+        id=expense_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    if expense.status != 'Pending':
+        flash("This expense has already been reviewed.", "warning")
+        return redirect(url_for('expenses'))
+    expense.status = 'Approved' if action == 'approve' else 'Rejected'
+    expense.approved_by = current_user.id
+    _finance_audit(
+        action + "d" if action == "approve" else "rejected",
+        "expense",
+        expense.id,
+        f"{expense.title}: GHS {expense.amount}"
+    )
+    db.session.commit()
+    flash(f"Expense {expense.status.lower()}.", "success")
+    return redirect(url_for('expenses'))
+
+
+@app.route('/finance/receipt/<kind>/<int:record_id>')
+@login_required
+@role_required('accountant', 'admin')
+def finance_receipt_file(kind, record_id):
+    if kind == 'expense':
+        record = Expense.query.filter_by(
+            id=record_id,
+            school_id=current_user.school_id
+        ).first_or_404()
+    elif kind == 'petty-cash':
+        record = PettyCashEntry.query.join(PettyCashFund).filter(
+            PettyCashEntry.id == record_id,
+            PettyCashFund.school_id == current_user.school_id
+        ).first_or_404()
+    else:
+        abort(404)
+    if not record.receipt_path:
+        abort(404)
+    receipt_dir = os.path.join(current_app.instance_path, 'finance_receipts')
+    receipt_file = os.path.join(
+        receipt_dir,
+        os.path.basename(record.receipt_path)
+    )
+    if not os.path.isfile(receipt_file):
+        abort(404)
+    return send_file(
+        receipt_file,
+        as_attachment=True,
+        download_name=os.path.basename(record.receipt_path)
+    )
+
+
+@app.route('/finance/petty-cash', methods=['GET', 'POST'])
+@login_required
+@role_required('accountant', 'admin')
+def petty_cash():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+    fund = PettyCashFund.query.filter_by(
+        school_id=current_user.school_id
+    ).first()
+
+    if request.method == 'POST':
+        action = request.form.get('action')
+        if action == 'fund':
+            if current_user.role != 'admin':
+                abort(403)
+            if fund:
+                flash("This school already has a petty cash fund.", "warning")
+                return redirect(url_for('petty_cash'))
+            name = (request.form.get('name') or '').strip()
+            custodian = (request.form.get('custodian') or '').strip()
+            try:
+                opening = _money(request.form.get('opening_balance') or 0)
+            except (InvalidOperation, ValueError, TypeError):
+                opening = None
+            if not name or not custodian or opening is None or opening < 0:
+                flash("Enter a fund name, custodian, and valid opening balance.", "warning")
+                return redirect(url_for('petty_cash'))
+            fund = PettyCashFund(
+                school_id=current_user.school_id,
+                name=name[:100],
+                custodian=custodian[:100],
+                opening_balance=opening
+            )
+            db.session.add(fund)
+            db.session.flush()
+            _finance_audit("created", "petty_cash_fund", fund.id, name)
+            db.session.commit()
+            flash("Petty cash fund created.", "success")
+            return redirect(url_for('petty_cash'))
+
+        if action == 'entry':
+            if current_user.role != 'accountant':
+                abort(403)
+            if not fund:
+                flash("A school administrator must create the petty cash fund first.", "warning")
+                return redirect(url_for('petty_cash'))
+            transaction_type = request.form.get('transaction_type')
+            category = (request.form.get('category') or '').strip()
+            description = (request.form.get('description') or '').strip()
+            try:
+                amount = _money(request.form.get('amount'))
+            except (InvalidOperation, ValueError, TypeError):
+                amount = None
+            if (
+                transaction_type not in {'Expense', 'Replenishment'}
+                or not category or not description or amount is None or amount <= 0
+            ):
+                flash("Enter a valid petty cash transaction.", "warning")
+                return redirect(url_for('petty_cash'))
+            try:
+                receipt_path = _save_finance_receipt(
+                    request.files.get('receipt')
+                )
+            except ValueError as error:
+                flash(str(error), "warning")
+                return redirect(url_for('petty_cash'))
+            except OSError:
+                current_app.logger.exception("Could not save a petty cash receipt.")
+                flash("The petty cash receipt could not be saved. Please try again.", "danger")
+                return redirect(url_for('petty_cash'))
+            active_period = _active_finance_period(current_user.school_id)
+            entry = PettyCashEntry(
+                fund_id=fund.id,
+                transaction_type=transaction_type,
+                category=category[:100],
+                description=description[:255],
+                amount=amount,
+                receipt_path=receipt_path,
+                status='Pending',
+                recorded_by=current_user.id,
+                term=active_period.term if active_period else None,
+                academic_year=active_period.academic_year if active_period else None
+            )
+            db.session.add(entry)
+            db.session.flush()
+            _finance_audit(
+                "submitted", "petty_cash_entry", entry.id,
+                f"{transaction_type}: GHS {amount}; {category}"
+            )
+            db.session.commit()
+            flash("Petty cash transaction submitted for administrator approval.", "success")
+            return redirect(url_for('petty_cash'))
+
+    entries = []
+    balance = Decimal("0.00")
+    if fund:
+        entries = PettyCashEntry.query.filter_by(
+            fund_id=fund.id
+        ).order_by(
+            PettyCashEntry.transaction_date.desc(),
+            PettyCashEntry.id.desc()
+        ).all()
+        balance = _money(fund.opening_balance)
+        for entry in entries:
+            if entry.status != 'Approved':
+                continue
+            change = _money(entry.amount)
+            balance += change if entry.transaction_type == 'Replenishment' else -change
+    return render_template(
+        'petty_cash.html',
+        fund=fund,
+        entries=entries,
+        balance=balance
+    )
+
+
+@app.route('/petty-cash/<int:entry_id>/<action>', methods=['POST'])
+@login_required
+@role_required('admin')
+def review_petty_cash(entry_id, action):
+    if action not in {'approve', 'reject'}:
+        abort(404)
+    entry = PettyCashEntry.query.join(PettyCashFund).filter(
+        PettyCashEntry.id == entry_id,
+        PettyCashFund.school_id == current_user.school_id
+    ).first_or_404()
+    if entry.status != 'Pending':
+        flash("This petty cash transaction has already been reviewed.", "warning")
+        return redirect(url_for('petty_cash'))
+    if (
+        action == 'approve'
+        and entry.transaction_type == 'Expense'
+    ):
+        fund_balance = _money(entry.fund.opening_balance)
+        approved_entries = PettyCashEntry.query.filter_by(
+            fund_id=entry.fund_id,
+            status='Approved'
+        ).all()
+        for approved in approved_entries:
+            amount = _money(approved.amount)
+            fund_balance += (
+                amount if approved.transaction_type == 'Replenishment'
+                else -amount
+            )
+        if _money(entry.amount) > fund_balance:
+            flash("This expense exceeds the approved petty cash balance.", "warning")
+            return redirect(url_for('petty_cash'))
+    entry.status = 'Approved' if action == 'approve' else 'Rejected'
+    entry.approved_by = current_user.id
+    _finance_audit(
+        'approved' if action == 'approve' else 'rejected',
+        'petty_cash_entry',
+        entry.id,
+        f"{entry.transaction_type}: GHS {entry.amount}"
+    )
+    db.session.commit()
+    flash(f"Petty cash transaction {entry.status.lower()}.", "success")
+    return redirect(url_for('petty_cash'))
+
+
+@app.route('/finance/budgets', methods=['GET', 'POST'])
+@login_required
+@role_required('accountant', 'admin')
+def finance_budgets():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+    active_period = _active_finance_period(current_user.school_id)
+
+    if request.method == 'POST':
+        category = (request.form.get('category') or '').strip()
+        term = (request.form.get('term') or '').strip()
+        academic_year = (request.form.get('academic_year') or '').strip()
+        try:
+            amount = _money(request.form.get('amount'))
+        except (InvalidOperation, ValueError, TypeError):
+            amount = None
+        if (
+            not category or len(category) > 100
+            or term not in {'Term 1', 'Term 2', 'Term 3'}
+            or not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', academic_year)
+            or amount is None or amount <= 0
+        ):
+            flash("Enter a valid budget category, term, year, and amount.", "warning")
+            return redirect(url_for('finance_budgets'))
+        budget = FinanceBudget.query.filter_by(
+            school_id=current_user.school_id,
+            category=category,
+            term=term,
+            academic_year=academic_year
+        ).first()
+        if budget is None:
+            budget = FinanceBudget(
+                school_id=current_user.school_id,
+                category=category,
+                term=term,
+                academic_year=academic_year,
+                amount=amount,
+                recorded_by=current_user.id
+            )
+            db.session.add(budget)
+        else:
+            budget.amount = amount
+        db.session.flush()
+        _finance_audit(
+            'saved', 'finance_budget', budget.id,
+            f"{category}: GHS {amount}; {term} {academic_year}"
+        )
+        db.session.commit()
+        flash("Budget saved.", "success")
+        return redirect(url_for('finance_budgets'))
+
+    budgets = FinanceBudget.query.filter_by(
+        school_id=current_user.school_id
+    ).order_by(
+        FinanceBudget.academic_year.desc(),
+        FinanceBudget.term,
+        FinanceBudget.category
+    ).all()
+    actual_by_budget = {}
+    for budget in budgets:
+        expense_total = db.session.query(func.sum(Expense.amount)).filter_by(
+            school_id=current_user.school_id,
+            category=budget.category,
+            term=budget.term,
+            academic_year=budget.academic_year,
+            status='Approved'
+        ).scalar() or 0
+        petty_total = db.session.query(func.sum(PettyCashEntry.amount)).join(
+            PettyCashFund
+        ).filter(
+            PettyCashFund.school_id == current_user.school_id,
+            PettyCashEntry.category == budget.category,
+            PettyCashEntry.term == budget.term,
+            PettyCashEntry.academic_year == budget.academic_year,
+            PettyCashEntry.transaction_type == 'Expense',
+            PettyCashEntry.status == 'Approved'
+        ).scalar() or 0
+        actual_by_budget[budget.id] = float(expense_total) + float(petty_total)
+    return render_template(
+        'finance_budgets.html',
+        budgets=budgets,
+        actual_by_budget=actual_by_budget,
+        active_period=active_period
+    )
 
 
 @app.route('/other-income', methods=['GET', 'POST'])
@@ -4413,24 +5213,25 @@ def other_income():
         payment_method = (request.form.get('payment_method') or '').strip()
 
         try:
-            amount = float(request.form.get('amount', ''))
+            amount = _money(request.form.get('amount', ''))
             received_on = date.fromisoformat(
                 request.form.get('received_date', '')
             )
-        except (TypeError, ValueError):
+        except (InvalidOperation, TypeError, ValueError):
             flash("Enter a valid amount and date for the income record.", "warning")
             return redirect(url_for('other_income'))
 
-        if not math.isfinite(amount) or amount <= 0:
+        if amount <= 0:
             flash("Income amount must be greater than zero.", "warning")
             return redirect(url_for('other_income'))
         if not category or not description:
             flash("Enter an income category and description.", "warning")
             return redirect(url_for('other_income'))
-        if payment_method not in {"Cash", "Momo", "Bank"}:
+        if payment_method not in {"Cash", "Momo", "Bank", "Card"}:
             flash("Select a valid payment method.", "warning")
             return redirect(url_for('other_income'))
 
+        active_period = _active_finance_period(current_user.school_id)
         record = OtherIncome(
             category=category,
             description=description,
@@ -4441,9 +5242,16 @@ def other_income():
             reference=reference or None,
             remarks=(request.form.get('remarks') or '').strip() or None,
             recorded_by=current_user.id,
-            school_id=current_user.school_id
+            school_id=current_user.school_id,
+            term=active_period.term if active_period else None,
+            academic_year=active_period.academic_year if active_period else None
         )
         db.session.add(record)
+        db.session.flush()
+        _finance_audit(
+            "recorded", "other_income", record.id,
+            f"{description}: GHS {amount}"
+        )
         db.session.commit()
         flash("Other income recorded successfully.", "success")
         return redirect(url_for('other_income'))
@@ -5562,9 +6370,27 @@ def students():
         )
 
         db.session.add(new_student)
+        db.session.flush()
+        _assign_student_admission_no(new_student)
+        active_period = _active_finance_period(current_user.school_id)
+        auto_invoice = None
+        if active_period:
+            auto_invoice = _create_student_invoice(
+                new_student,
+                active_period.term,
+                active_period.academic_year
+            )
         db.session.commit()
 
         flash("Student added successfully ✅", "success")
+        if active_period and auto_invoice:
+            flash("An invoice for the active term was generated.", "success")
+        elif active_period:
+            flash(
+                "Student was added, but no invoice was generated. "
+                "Check the class fee schedule for the active term.",
+                "warning"
+            )
         if new_student.parent_phone:
             school_name = (
                 new_student.school.name
@@ -5609,6 +6435,47 @@ def students():
         classes=classes,
         selected_class=selected_class
     )
+
+
+@app.route('/students/<int:student_id>/id-card')
+@login_required
+@role_required('admin', 'teacher')
+def student_id_card(student_id):
+    if current_user.school_id is None:
+        return redirect(url_for('login'))
+
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    if (
+        current_user.role == 'teacher'
+        and student.classroom not in current_user.classes
+    ):
+        flash("Access denied", "danger")
+        return redirect(url_for('teacher_dashboard'))
+
+    if not student.admission_no:
+        _assign_student_admission_no(student)
+        db.session.commit()
+
+    token = URLSafeSerializer(
+        current_app.config['SECRET_KEY'],
+        salt='student-id-card'
+    ).dumps({
+        'student_id': student.id,
+        'school_id': student.school_id
+    })
+    qr_image = qrcode.make(token, image_factory=SvgPathImage, box_size=8)
+    qr_buffer = io.BytesIO()
+    qr_image.save(qr_buffer)
+    qr_code = base64.b64encode(qr_buffer.getvalue()).decode('ascii')
+    return render_template(
+        'student_id_card.html',
+        student=student,
+        qr_code=qr_code
+    )
+
 
 @app.route('/student_profile/<int:student_id>')
 @login_required
@@ -5720,11 +6587,18 @@ def edit_class(id):
 
 @app.route('/delete_student/<int:id>')
 @login_required
+@role_required('admin')
 def delete_student(id):
-    if current_user.role == 'headmaster':
-        return redirect(url_for('headmaster_dashboard'))
-
-    student = Student.query.get_or_404(id)
+    student = Student.query.filter_by(
+        id=id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    if Invoice.query.filter_by(student_id=student.id).first():
+        flash(
+            "This student has finance records. Keep the student record so invoices and payments remain auditable.",
+            "warning"
+        )
+        return redirect(url_for('students'))
     AdmissionApplication.query.filter_by(
         student_id=student.id
     ).update(
@@ -5741,21 +6615,29 @@ def delete_student(id):
 
 @app.route('/edit_student/<int:id>', methods=['GET', 'POST'])
 @login_required
+@role_required('admin')
 def edit_student(id):
     if current_user.role == 'headmaster':
         return redirect(url_for('headmaster_dashboard'))
 
-    student = Student.query.get_or_404(id)
+    student = Student.query.filter_by(
+        id=id,
+        school_id=current_user.school_id
+    ).first_or_404()
 
     if request.method == 'POST':
         name = (request.form.get('name') or '').strip()
-        class_id = request.form.get('class_id')
+        class_id = request.form.get('class_id', type=int)
+        classroom = SchoolClass.query.filter_by(
+            id=class_id,
+            school_id=current_user.school_id
+        ).first() if class_id else None
         gender = (request.form.get('gender') or '').strip().title()
         phone = request.form.get('phone')
         parent_phone = request.form.get('parent_phone')
         formatted_phone = format_ghana_phone(phone)
         formatted_parent_phone = format_ghana_phone(parent_phone)
-        if not name or not class_id or gender not in {'Male', 'Female'}:
+        if not name or classroom is None or gender not in {'Male', 'Female'}:
             flash("Enter a name, class, and valid gender.", "warning")
             return redirect(url_for('edit_student', id=student.id))
         if phone and not formatted_phone:
@@ -5765,19 +6647,45 @@ def edit_student(id):
             flash("Invalid parent/guardian Ghana phone number.", "warning")
             return redirect(url_for('edit_student', id=student.id))
 
+        old_class_id = student.class_id
         student.name = name
-        student.class_id = int(class_id)
+        student.class_id = classroom.id
         student.gender = gender
         student.phone = formatted_phone
         student.parent_phone = formatted_parent_phone
+        active_period = None
+        auto_invoice = None
+        if student.class_id != old_class_id:
+            active_period = _active_finance_period(current_user.school_id)
+            if active_period:
+                auto_invoice = _create_student_invoice(
+                    student,
+                    active_period.term,
+                    active_period.academic_year
+                )
         db.session.commit()
         flash("Student details updated.", "success")
+        if student.class_id != old_class_id and active_period:
+            if auto_invoice:
+                flash("An invoice for the active term was generated.", "success")
+            elif not Invoice.query.filter_by(
+                student_id=student.id,
+                term=active_period.term,
+                academic_year=active_period.academic_year
+            ).first():
+                flash(
+                    "Class was updated, but no invoice was generated. "
+                    "Check the class fee schedule for the active term.",
+                    "warning"
+                )
         return redirect(url_for('students'))
 
     return render_template(
         'Edit_student.html',
         student=student,
-        classes=SchoolClass.query.order_by(SchoolClass.name).all()
+        classes=SchoolClass.query.filter_by(
+            school_id=current_user.school_id
+        ).order_by(SchoolClass.name).all()
     )
 
 # =========================
@@ -6094,6 +7002,135 @@ def attendance(class_id):
         stats=stats,
         today=datetime.now().date()
     )
+
+
+@app.route('/attendance/<int:class_id>/scan', methods=['POST'])
+@login_required
+def scan_student_attendance(class_id):
+    if current_user.role not in {'admin', 'teacher'}:
+        return jsonify(
+            error="Only teachers and administrators can scan student IDs."
+        ), 403
+    if current_user.school_id is None:
+        return jsonify(
+            error="Your school has not been assigned."
+        ), 403
+
+    classroom = SchoolClass.query.filter_by(
+        id=class_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    if (
+        current_user.role == 'teacher'
+        and current_user not in classroom.teachers
+    ):
+        return jsonify(error="You are not assigned to this class."), 403
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(
+            error="Send a valid student ID scan."
+        ), 400
+    token = payload.get('token')
+    term = payload.get('term')
+    academic_year = payload.get('academic_year')
+    if not isinstance(token, str) or not token or len(token) > 500:
+        return jsonify(
+            error="Scan a valid student ID card."
+        ), 400
+    if not isinstance(term, str) or not isinstance(academic_year, str):
+        return jsonify(
+            error="Select a valid term and academic year."
+        ), 400
+    term = term.strip()
+    academic_year = academic_year.strip()
+    if term not in {'Term 1', 'Term 2', 'Term 3'}:
+        return jsonify(
+            error="Select a valid term on the attendance page."
+        ), 400
+    if not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', academic_year):
+        return jsonify(
+            error="Enter a valid academic year on the attendance page."
+        ), 400
+
+    serializer = URLSafeSerializer(
+        current_app.config['SECRET_KEY'],
+        salt='student-id-card'
+    )
+    try:
+        card_data = serializer.loads(token)
+    except BadSignature:
+        return jsonify(
+            error="This student ID is invalid. Use a card generated by this school."
+        ), 400
+
+    if not isinstance(card_data, dict):
+        return jsonify(error="This student ID is invalid."), 400
+    student_id = card_data.get('student_id')
+    school_id = card_data.get('school_id')
+    if not isinstance(student_id, int) or school_id != current_user.school_id:
+        return jsonify(error="This student ID does not belong to your school."), 404
+
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id,
+        class_id=classroom.id
+    ).first()
+    if student is None:
+        return jsonify(error="The scanned student is not assigned to this class."), 404
+
+    today = datetime.now().date()
+    attendance_record = Attendance.query.filter_by(
+        student_id=student.id,
+        school_id=current_user.school_id,
+        date=today,
+        term=term,
+        academic_year=academic_year
+    ).first()
+    if attendance_record and attendance_record.status == 'Present':
+        return jsonify(
+            status='duplicate',
+            message=f"{student.name} is already marked present today."
+        )
+
+    if attendance_record:
+        attendance_record.status = 'Present'
+    else:
+        db.session.add(Attendance(
+            student_id=student.id,
+            status='Present',
+            date=today,
+            term=term,
+            academic_year=academic_year,
+            school_id=current_user.school_id
+        ))
+    db.session.commit()
+
+    school_name = student.school.name if student.school else "School"
+    sent, reason = _notify_parent(
+        student,
+        f"{school_name}: {student.name} has arrived at school today."
+    )
+    if sent:
+        message = f"{student.name} checked in. Parent/guardian SMS sent."
+        sms_status = 'sent'
+    elif reason == 'no_parent_phone':
+        message = f"{student.name} checked in. No parent/guardian phone is on file."
+        sms_status = 'unavailable'
+    else:
+        message = (
+            f"{student.name} checked in, but the parent/guardian SMS "
+            f"could not be sent ({reason.replace('_', ' ')})."
+        )
+        sms_status = 'failed'
+    return jsonify(
+        status='present',
+        student=student.name,
+        admission_no=student.admission_no,
+        sms_status=sms_status,
+        message=message
+    )
+
 # =========================
 # INVOICES
 # =========================
@@ -6117,6 +7154,12 @@ def invoices():
         if not student_id or not term or not academic_year:
             flash("Select a student, term, and academic year.", "warning")
             return redirect(url_for('invoices'))
+        if (
+            term not in {'Term 1', 'Term 2', 'Term 3'}
+            or not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', academic_year)
+        ):
+            flash("Select a valid term and academic year.", "warning")
+            return redirect(url_for('invoices'))
 
         student = Student.query.filter_by(
             id=student_id,
@@ -6125,19 +7168,6 @@ def invoices():
 
         if not student:
             flash("Student not found", "danger")
-            return redirect(url_for('invoices'))
-
-        schedule = TermFeeSchedule.query.filter_by(
-            class_id=student.class_id,
-            term=term,
-            academic_year=academic_year
-        ).first()
-
-        if schedule is None:
-            flash(
-                f"No fee schedule is set for {student.classroom.name}, {term} ({academic_year}).",
-                "warning"
-            )
             return redirect(url_for('invoices'))
 
         existing_invoice = Invoice.query.filter_by(
@@ -6150,28 +7180,11 @@ def invoices():
             flash("An invoice already exists for this learner and period.", "warning")
             return redirect(url_for('invoices'))
 
-        fee_items = {
-            "tuition_fee": float(schedule.tuition_fee or 0),
-            "sports_fee": float(schedule.sports_fee or 0),
-            "library_fee": float(schedule.library_fee or 0),
-            "ict_fee": float(schedule.ict_fee or 0),
-        }
-        invoice_total = round(sum(fee_items.values()), 2)
-        if invoice_total <= 0:
+        new_invoice = _create_student_invoice(student, term, academic_year)
+        if new_invoice is None:
             flash("The selected term fee schedule has no charges to invoice.", "warning")
             return redirect(url_for('invoices'))
 
-        new_invoice = Invoice(
-            student_id=student.id,
-            amount=invoice_total,
-            status='Pending',
-            term=term,
-            academic_year=academic_year,
-            school_id=current_user.school_id,
-            **fee_items
-        )
-
-        db.session.add(new_invoice)
         db.session.commit()
 
         flash(
@@ -6238,6 +7251,7 @@ def payment_system():
         Invoice.student_id == Student.id
     ).filter(
         Student.school_id == school_id,
+        Invoice.status != 'Cancelled',
         Invoice.amount > func.coalesce(Invoice.partial_paid, 0)
     )
     total_outstanding = float(
@@ -6249,6 +7263,7 @@ def payment_system():
         .join(Student, Invoice.student_id == Student.id)
         .filter(
             Student.school_id == school_id,
+            Invoice.status != 'Cancelled',
             Invoice.amount > func.coalesce(Invoice.partial_paid, 0)
         )
         .scalar() or 0
@@ -6280,7 +7295,10 @@ def payment_system():
     total_fees = float(
         db.session.query(func.sum(Invoice.amount))
         .join(Student, Invoice.student_id == Student.id)
-        .filter(Student.school_id == school_id)
+        .filter(
+            Student.school_id == school_id,
+            Invoice.status != 'Cancelled'
+        )
         .scalar() or 0
     )
     total_received = float(
@@ -6291,10 +7309,37 @@ def payment_system():
     )
     total_expenses = float(
         db.session.query(func.sum(Expense.amount))
-        .filter(Expense.school_id == school_id)
+        .filter(
+            Expense.school_id == school_id,
+            Expense.status == 'Approved'
+        )
         .scalar() or 0
     )
+    total_expenses += float(db.session.query(
+        func.sum(PettyCashEntry.amount)
+    ).join(PettyCashFund).filter(
+        PettyCashFund.school_id == school_id,
+        PettyCashEntry.status == 'Approved',
+        PettyCashEntry.transaction_type == 'Expense'
+    ).scalar() or 0)
     profit = total_received - total_expenses
+    credit_balances = defaultdict(lambda: Decimal("0.00"))
+    credit_rows = StudentCreditTransaction.query.join(Student).filter(
+        Student.school_id == school_id
+    ).all()
+    for row in credit_rows:
+        credit_balances[row.student_id] += (
+            _money(row.amount)
+            if row.transaction_type == 'Credit'
+            else -_money(row.amount)
+        )
+    credit_students = [
+        (student, credit_balances[student.id])
+        for student in Student.query.filter_by(school_id=school_id).order_by(
+            Student.name
+        ).all()
+        if credit_balances[student.id] > 0
+    ]
 
     return render_template(
         'payment_system.html',
@@ -6305,36 +7350,215 @@ def payment_system():
         total_received=total_received,
         total_outstanding=total_outstanding,
         total_expenses=total_expenses,
-        profit=profit
+        profit=profit,
+        credit_balances=credit_balances,
+        credit_students=credit_students
     )
+
+
+def _finance_audit(action, entity_type, entity_id=None, details=""):
+    if not current_user.is_authenticated or not current_user.school_id:
+        return
+    db.session.add(FinanceAuditLog(
+        school_id=current_user.school_id,
+        user_id=current_user.id,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        details=str(details)[:2000]
+    ))
+
+
+def _active_finance_period(school_id):
+    return AcademicPeriodSetting.query.filter_by(
+        school_id=school_id
+    ).first()
+
+
+def _create_student_invoice(student, term, academic_year):
+    classroom = SchoolClass.query.filter_by(
+        id=student.class_id,
+        school_id=student.school_id
+    ).first()
+    if classroom is None:
+        return None
+
+    existing = Invoice.query.filter_by(
+        student_id=student.id,
+        term=term,
+        academic_year=academic_year
+    ).first()
+    if existing:
+        return None
+
+    schedule = TermFeeSchedule.query.filter_by(
+        class_id=classroom.id,
+        term=term,
+        academic_year=academic_year
+    ).first()
+    category_items = (
+        TermFeeItem.query.join(FeeCategory)
+        .filter(
+            TermFeeItem.class_id == classroom.id,
+            TermFeeItem.term == term,
+            TermFeeItem.academic_year == academic_year,
+            FeeCategory.school_id == student.school_id,
+            FeeCategory.active.is_(True)
+        ).order_by(FeeCategory.name)
+        .all()
+    )
+    if schedule is None and not category_items:
+        return None
+
+    legacy = {
+        "tuition_fee": _money(schedule.tuition_fee if schedule else 0),
+        "sports_fee": _money(schedule.sports_fee if schedule else 0),
+        "library_fee": _money(schedule.library_fee if schedule else 0),
+        "ict_fee": _money(schedule.ict_fee if schedule else 0),
+    }
+    item_descriptions = [
+        (name.replace("_fee", "").replace("_", " ").title(), amount)
+        for name, amount in legacy.items() if amount > 0
+    ]
+    item_descriptions.extend(
+        (item.category.name, _money(item.amount))
+        for item in category_items if _money(item.amount) > 0
+    )
+    gross = sum((amount for _, amount in item_descriptions), Decimal("0.00"))
+    if gross <= 0:
+        return None
+
+    discount = StudentDiscount.query.filter_by(
+        student_id=student.id,
+        active=True
+    ).order_by(StudentDiscount.id.desc()).first()
+    discount_amount = Decimal("0.00")
+    discount_label = None
+    if discount:
+        discount_label = discount.name
+        if discount.discount_type == "percent":
+            discount_amount = (gross * _money(discount.value) / 100).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        elif discount.discount_type == "fixed":
+            discount_amount = min(gross, _money(discount.value))
+        elif discount.discount_type == "waiver":
+            discount_amount = gross
+        discount_amount = min(gross, discount_amount)
+
+    net_total = gross - discount_amount
+    invoice = Invoice(
+        student_id=student.id,
+        amount=float(net_total),
+        partial_paid=0,
+        status='Waived' if net_total == 0 else 'Pending',
+        term=term,
+        academic_year=academic_year,
+        school_id=student.school_id,
+        discount_amount=discount_amount,
+        discount_label=discount_label,
+        **{name: float(value) for name, value in legacy.items()}
+    )
+    db.session.add(invoice)
+    db.session.flush()
+    for description, amount in item_descriptions:
+        db.session.add(InvoiceItem(
+            invoice_id=invoice.id,
+            description=description,
+            amount=amount
+        ))
+
+    credit_rows = StudentCreditTransaction.query.filter_by(
+        student_id=student.id
+    ).all()
+    credit_balance = sum(
+        (
+            _money(row.amount)
+            if row.transaction_type == "Credit"
+            else -_money(row.amount)
+            for row in credit_rows
+        ),
+        Decimal("0.00")
+    )
+    applied_credit = min(max(credit_balance, Decimal("0.00")), net_total)
+    if applied_credit > 0:
+        invoice.partial_paid = float(applied_credit)
+        invoice.status = (
+            'Paid' if applied_credit >= net_total else 'Partial'
+        )
+        db.session.add(StudentCreditTransaction(
+            student_id=student.id,
+            invoice_id=invoice.id,
+            transaction_type="Applied",
+            amount=applied_credit,
+            recorded_by=current_user.id if current_user.is_authenticated else None
+        ))
+
+    _finance_audit(
+        "created", "invoice", invoice.id,
+        f"Student {student.id}, {term} {academic_year}, total GHS {net_total}; "
+        f"discount {discount_label or 'none'}: GHS {discount_amount}"
+    )
+    return invoice
 
 
 def _record_invoice_payment(invoice, amount, method):
-    """Record one payment transaction and keep its invoice balance in sync."""
-    remaining = max(
-        float(invoice.amount or 0) - float(invoice.partial_paid or 0),
-        0
-    )
-    if not math.isfinite(amount) or amount <= 0:
+    """Record a payment, allocate it to the invoice, and retain any excess as credit."""
+    if invoice.status == 'Cancelled':
+        raise ValueError("Payments cannot be recorded on a cancelled invoice.")
+    try:
+        received = _money(amount)
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("Enter a valid payment amount.")
+    if received <= 0:
         raise ValueError("Enter a payment amount greater than zero.")
-    if amount > remaining:
-        raise ValueError("Payment amount cannot exceed the invoice balance.")
-    if method not in {"Cash", "Momo", "Bank"}:
+    if method not in {"Cash", "Momo", "Bank", "Card"}:
         raise ValueError("Select a valid payment method.")
+    if invoice.student is None:
+        raise ValueError("The invoice has no linked student.")
 
+    remaining = max(
+        _money(invoice.amount) - _money(invoice.partial_paid),
+        Decimal("0.00")
+    )
+    applied = min(received, remaining)
+    excess = received - applied
     payment = Payment(
         student_id=invoice.student_id,
         invoice_id=invoice.id,
-        amount_paid=amount,
-        method=method
-    )
-    invoice.partial_paid = float(invoice.partial_paid or 0) + amount
-    invoice.status = (
-        'Paid'
-        if invoice.partial_paid >= float(invoice.amount or 0)
-        else 'Partial'
+        amount_paid=received,
+        amount_applied=applied,
+        method=method,
+        school_id=invoice.student.school_id,
+        recorded_by=current_user.id
     )
     db.session.add(payment)
+    db.session.flush()
+    payment.receipt_no = f"RCP-{invoice.student.school_id}-{payment.id:08d}"
+    invoice.partial_paid = float(_money(invoice.partial_paid) + applied)
+    invoice.status = (
+        'Paid'
+        if _money(invoice.partial_paid) >= _money(invoice.amount)
+        else 'Partial'
+    )
+    payment.balance_after = max(
+        _money(invoice.amount) - _money(invoice.partial_paid),
+        Decimal("0.00")
+    )
+    if excess > 0:
+        db.session.add(StudentCreditTransaction(
+            student_id=invoice.student_id,
+            invoice_id=invoice.id,
+            payment_id=payment.id,
+            transaction_type="Credit",
+            amount=excess,
+            recorded_by=current_user.id
+        ))
+    _finance_audit(
+        "payment_received", "payment", payment.id,
+        f"Receipt {payment.receipt_no}; received GHS {received}; "
+        f"applied GHS {applied}; credit GHS {excess}; method {method}"
+    )
     db.session.commit()
 
     student = invoice.student
@@ -6347,11 +7571,13 @@ def _record_invoice_payment(invoice, amount, method):
 
     school_name = student.school.name if student.school else "School"
     message = (
-        f"{school_name}: GHS {amount:.2f} payment received for "
+        f"{school_name}: GHS {received:.2f} payment received for "
         f"{student.name}. Term {invoice.term or 'N/A'}, "
         f"{invoice.academic_year or 'N/A'}. Remaining balance: "
         f"GHS {max(float(invoice.amount or 0) - float(invoice.partial_paid or 0), 0):.2f}."
     )
+    if excess > 0:
+        message += f" Credit balance: GHS {excess:.2f}."
     sent, reason = _notify_parent(student, message)
     if not sent:
         flash(
@@ -6369,9 +7595,13 @@ def _record_invoice_payment(invoice, amount, method):
 @role_required('accountant', 'admin')
 def pay_school_fee(student_id):
 
-    student = Student.query.get_or_404(student_id)
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
     invoice = Invoice.query.filter(
         Invoice.student_id == student.id,
+        Invoice.status != 'Cancelled',
         Invoice.amount > func.coalesce(Invoice.partial_paid, 0)
     ).order_by(
         Invoice.date_created.asc(),
@@ -6417,20 +7647,163 @@ def download_invoice(id):
 
 @app.route('/finance_dashboard')
 @login_required
+@role_required('accountant', 'admin')
 def finance_dashboard():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+    school_id = current_user.school_id
+    today = date.today()
+    today_start = datetime.combine(today, datetime.min.time())
+    tomorrow_start = today_start + timedelta(days=1)
+    week_start = today_start - timedelta(days=today.weekday())
+    active_period = _active_finance_period(school_id)
 
-    invoices = Invoice.query.filter_by(status="Paid").all()
+    payments = Payment.query.join(Student).filter(
+        Student.school_id == school_id
+    )
+    collected_today = float(payments.filter(
+        Payment.payment_date >= today_start,
+        Payment.payment_date < tomorrow_start
+    ).with_entities(func.sum(Payment.amount_paid)).scalar() or 0)
+    collected_week = float(payments.filter(
+        Payment.payment_date >= week_start,
+        Payment.payment_date < tomorrow_start
+    ).with_entities(func.sum(Payment.amount_paid)).scalar() or 0)
+    period_payments = payments.join(Invoice).filter(
+        Invoice.term == active_period.term,
+        Invoice.academic_year == active_period.academic_year
+    ) if active_period else payments.filter(False)
+    collected_term = float(period_payments.with_entities(
+        func.sum(Payment.amount_paid)
+    ).scalar() or 0)
 
+    approved_expenses = Expense.query.filter_by(
+        school_id=school_id,
+        status='Approved'
+    ).all()
+    if active_period:
+        approved_expenses = [
+            expense for expense in approved_expenses
+            if expense.term == active_period.term
+            and expense.academic_year == active_period.academic_year
+        ]
+        other_income_total = float(db.session.query(
+            func.sum(OtherIncome.amount)
+        ).filter_by(
+            school_id=school_id,
+            term=active_period.term,
+            academic_year=active_period.academic_year
+        ).scalar() or 0)
+    else:
+        other_income_total = float(db.session.query(
+            func.sum(OtherIncome.amount)
+        ).filter_by(school_id=school_id).scalar() or 0)
+    expenses_total = sum(float(expense.amount or 0) for expense in approved_expenses)
+    petty_cash_expenses = PettyCashEntry.query.join(PettyCashFund).filter(
+        PettyCashFund.school_id == school_id,
+        PettyCashEntry.status == 'Approved',
+        PettyCashEntry.transaction_type == 'Expense',
+        PettyCashEntry.term == active_period.term if active_period else True,
+        PettyCashEntry.academic_year == active_period.academic_year if active_period else True
+    ).all()
+    expenses_total += sum(float(entry.amount or 0) for entry in petty_cash_expenses)
+    class_collection = db.session.query(
+        SchoolClass.name,
+        func.sum(Payment.amount_paid)
+    ).join(Student, Student.class_id == SchoolClass.id).join(
+        Payment, Payment.student_id == Student.id
+    ).join(
+        Invoice, Invoice.id == Payment.invoice_id
+    ).filter(
+        SchoolClass.school_id == school_id
+    )
+    if active_period:
+        class_collection = class_collection.filter(
+            Invoice.term == active_period.term,
+            Invoice.academic_year == active_period.academic_year
+        )
+    class_collection = class_collection.group_by(
+        SchoolClass.id, SchoolClass.name
+    ).order_by(SchoolClass.name).all()
+
+    invoice_rows = Invoice.query.join(Student).filter(
+        Student.school_id == school_id,
+        Invoice.status != 'Cancelled'
+    ).all()
+    debtors = []
+    for invoice in invoice_rows:
+        balance = max(
+            float(invoice.amount or 0) - float(invoice.partial_paid or 0),
+            0
+        )
+        if balance:
+            debtors.append((invoice.student, invoice, balance))
+    debtors.sort(key=lambda row: row[2], reverse=True)
+
+    cashbook = []
+    for payment in payments.filter(
+        Payment.payment_date >= today_start,
+        Payment.payment_date < tomorrow_start
+    ).all():
+        cashbook.append({
+            'time': payment.payment_date,
+            'type': 'Fee payment',
+            'description': f"{payment.student.name} ({payment.method})",
+            'amount': float(payment.amount_paid or 0)
+        })
+    for expense in approved_expenses:
+        if expense.date_created and today_start <= expense.date_created < tomorrow_start:
+            cashbook.append({
+                'time': expense.date_created,
+                'type': 'Expense',
+                'description': f"{expense.category}: {expense.title}",
+                'amount': -float(expense.amount or 0)
+            })
+    for entry in petty_cash_expenses:
+        if entry.transaction_date and today_start <= entry.transaction_date < tomorrow_start:
+            cashbook.append({
+                'time': entry.transaction_date,
+                'type': 'Petty cash expense',
+                'description': f"{entry.category}: {entry.description}",
+                'amount': -float(entry.amount or 0)
+            })
+    for income in OtherIncome.query.filter(
+        OtherIncome.school_id == school_id,
+        OtherIncome.received_date >= today_start,
+        OtherIncome.received_date < tomorrow_start
+    ).all():
+        cashbook.append({
+            'time': income.received_date,
+            'type': 'Other income',
+            'description': income.description or income.category,
+            'amount': float(income.amount or 0)
+        })
+    cashbook.sort(key=lambda row: row['time'], reverse=True)
+
+    first_month = (today.replace(day=1) - timedelta(days=365)).replace(day=1)
+    monthly_payments = Payment.query.join(Student).filter(
+        Student.school_id == school_id,
+        Payment.payment_date >= datetime.combine(first_month, datetime.min.time())
+    ).order_by(Payment.payment_date).all()
     monthly_data = {}
-
-    for inv in invoices:
-        month = inv.date_created.strftime("%Y-%m")
-        monthly_data[month] = monthly_data.get(month, 0) + inv.amount
-
+    for payment in monthly_payments:
+        month = payment.payment_date.strftime("%Y-%m")
+        monthly_data[month] = monthly_data.get(month, 0) + float(payment.amount_paid or 0)
     return render_template(
         "finance_dashboard.html",
         labels=list(monthly_data.keys()),
-        values=list(monthly_data.values())
+        values=list(monthly_data.values()),
+        collected_today=collected_today,
+        collected_week=collected_week,
+        collected_term=collected_term,
+        active_period=active_period,
+        expenses_total=expenses_total,
+        other_income_total=other_income_total,
+        net_income=collected_term + other_income_total - expenses_total,
+        class_collection=class_collection,
+        debtors=debtors[:100],
+        cashbook=cashbook[:100]
     )
 
 @app.route('/finance')
@@ -6458,7 +7831,7 @@ def finance():
     if start_date and end_date and start_date > end_date:
         flash("The start date must be on or before the end date.", "warning")
         return redirect(url_for('finance'))
-    if selected_method and selected_method not in {"Cash", "Momo", "Bank"}:
+    if selected_method and selected_method not in {"Cash", "Momo", "Bank", "Card"}:
         flash("Select a valid payment method.", "warning")
         return redirect(url_for('finance'))
 
@@ -6540,7 +7913,9 @@ def finance():
     students_with_outstanding = 0
 
     for student in students:
-        invoice_query = Invoice.query.filter_by(student_id=student.id)
+        invoice_query = Invoice.query.filter_by(student_id=student.id).filter(
+            Invoice.status != 'Cancelled'
+        )
         if selected_year:
             invoice_query = invoice_query.filter(
                 Invoice.academic_year == selected_year
@@ -6706,7 +8081,16 @@ def finance():
         ).scalar() or 0
     )
 
-    expense_query = Expense.query.filter_by(school_id=school_id)
+    expense_query = Expense.query.filter_by(
+        school_id=school_id,
+        status='Approved'
+    )
+    if selected_year:
+        expense_query = expense_query.filter(
+            Expense.academic_year == selected_year
+        )
+    if selected_term:
+        expense_query = expense_query.filter(Expense.term == selected_term)
     expense_query = apply_date_range(expense_query, Expense.date_created)
     expenses = expense_query.all()
     total_expenses = sum(float(item.amount or 0) for item in expenses)
@@ -6715,9 +8099,34 @@ def finance():
         for item in expenses
         if "salary" in (item.category or "").lower()
     )
+    petty_query = PettyCashEntry.query.join(PettyCashFund).filter(
+        PettyCashFund.school_id == school_id,
+        PettyCashEntry.status == 'Approved',
+        PettyCashEntry.transaction_type == 'Expense'
+    )
+    if selected_year:
+        petty_query = petty_query.filter(
+            PettyCashEntry.academic_year == selected_year
+        )
+    if selected_term:
+        petty_query = petty_query.filter(PettyCashEntry.term == selected_term)
+    petty_query = apply_date_range(petty_query, PettyCashEntry.transaction_date)
+    petty_expenses = petty_query.all()
+    total_expenses += sum(float(item.amount or 0) for item in petty_expenses)
+    salary_expenses += sum(
+        float(item.amount or 0)
+        for item in petty_expenses
+        if "salary" in (item.category or "").lower()
+    )
 
     income_query = OtherIncome.query.filter_by(school_id=school_id)
     income_query = apply_date_range(income_query, OtherIncome.received_date)
+    if selected_year:
+        income_query = income_query.filter(
+            OtherIncome.academic_year == selected_year
+        )
+    if selected_term:
+        income_query = income_query.filter(OtherIncome.term == selected_term)
     if selected_method:
         income_query = income_query.filter(
             OtherIncome.payment_method == selected_method
@@ -6758,9 +8167,13 @@ def finance():
 
 @app.route('/student_payment/<int:student_id>')
 @login_required
+@role_required('accountant', 'admin')
 def student_payment(student_id):
 
-    student = Student.query.get_or_404(student_id)
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
 
     fee_structure = FeeStructure.query.filter_by(
         class_id=student.class_id
@@ -6789,12 +8202,24 @@ def student_payment(student_id):
 @role_required('admin', 'accountant')
 def update_fee(student_id):
 
-    student = Student.query.get_or_404(student_id)
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
 
-    student.fee_amount = float(
-        request.form['fee_amount']
+    try:
+        fee_amount = _money(request.form.get('fee_amount'))
+        if fee_amount < 0:
+            raise ValueError
+    except (InvalidOperation, ValueError, TypeError):
+        flash("Enter a valid non-negative student fee.", "warning")
+        return redirect(url_for('finance'))
+
+    student.fee_amount = float(fee_amount)
+    _finance_audit(
+        'updated', 'student_fee', student.id,
+        f"Legacy fee set to GHS {fee_amount}"
     )
-
     db.session.commit()
 
     flash(
@@ -6806,16 +8231,49 @@ def update_fee(student_id):
 
 @app.route('/debtors')
 @login_required
+@role_required('accountant', 'admin')
 def debtors():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
 
+    school_id = current_user.school_id
+    classes = SchoolClass.query.filter_by(
+        school_id=school_id
+    ).order_by(SchoolClass.name).all()
+    selected_class = request.args.get('class_id', type=int)
+    selected_term = (request.args.get('term') or '').strip()
+    selected_year = (request.args.get('academic_year') or '').strip()
+    if selected_class and selected_class not in {classroom.id for classroom in classes}:
+        flash("The selected class is not available.", "warning")
+        return redirect(url_for('debtors'))
+    if selected_term and selected_term not in {'Term 1', 'Term 2', 'Term 3'}:
+        flash("Select a valid term.", "warning")
+        return redirect(url_for('debtors'))
+    if selected_year and not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', selected_year):
+        flash("Enter a valid academic year.", "warning")
+        return redirect(url_for('debtors'))
+
+    students_query = Student.query.filter_by(school_id=school_id)
+    if selected_class:
+        students_query = students_query.filter_by(class_id=selected_class)
     data = []
 
-    for s in Student.query.all():
-
-        invoices = Invoice.query.filter_by(student_id=s.id).all()
+    for s in students_query.all():
+        invoices_query = Invoice.query.filter(
+            Invoice.student_id == s.id,
+            Invoice.status != 'Cancelled'
+        )
+        if selected_term:
+            invoices_query = invoices_query.filter(Invoice.term == selected_term)
+        if selected_year:
+            invoices_query = invoices_query.filter(
+                Invoice.academic_year == selected_year
+            )
+        invoices = invoices_query.all()
 
         balance = sum(
-            (i.amount - (i.partial_paid or 0))
+            max(i.amount - (i.partial_paid or 0), 0)
             for i in invoices
         )
 
@@ -6825,7 +8283,77 @@ def debtors():
                 "balance": balance
             })
 
-    return render_template('debtors.html', debtors=data)
+    years = sorted({
+        year for (year,) in db.session.query(Invoice.academic_year)
+        .join(Student, Student.id == Invoice.student_id)
+        .filter(
+            Student.school_id == school_id,
+            Invoice.academic_year.isnot(None),
+            Invoice.academic_year != ''
+        ).distinct().all()
+    }, reverse=True)
+    return render_template(
+        'debtors.html',
+        debtors=data,
+        classes=classes,
+        years=years,
+        selected_class=selected_class,
+        selected_term=selected_term,
+        selected_year=selected_year
+    )
+
+
+@app.route('/finance/send-reminder/<int:student_id>', methods=['POST'])
+@login_required
+@role_required('accountant', 'admin')
+def send_fee_reminder(student_id):
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    selected_term = (request.args.get('term') or '').strip()
+    selected_year = (request.args.get('academic_year') or '').strip()
+    if selected_term and selected_term not in {'Term 1', 'Term 2', 'Term 3'}:
+        flash("Select a valid term before sending the reminder.", "warning")
+        return redirect(url_for('debtors'))
+    if selected_year and not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', selected_year):
+        flash("Select a valid academic year before sending the reminder.", "warning")
+        return redirect(url_for('debtors'))
+    invoice_query = Invoice.query.filter(
+        Invoice.student_id == student.id,
+        Invoice.status != 'Cancelled'
+    )
+    if selected_term:
+        invoice_query = invoice_query.filter(Invoice.term == selected_term)
+    if selected_year:
+        invoice_query = invoice_query.filter(
+            Invoice.academic_year == selected_year
+        )
+    outstanding = sum(
+        max(float(invoice.amount or 0) - float(invoice.partial_paid or 0), 0)
+        for invoice in invoice_query.all()
+    )
+    if outstanding <= 0:
+        flash("This student has no outstanding fee balance.", "info")
+        return redirect(url_for('debtors'))
+    school_name = student.school.name if student.school else "School"
+    period_label = " ".join(
+        value for value in (selected_term, selected_year) if value
+    )
+    period = f" for {period_label}" if period_label else ""
+    sent, reason = _notify_parent(
+        student,
+        f"{school_name}: Reminder that {student.name} has an outstanding "
+        f"school fee balance{period} of GHS {outstanding:.2f}. "
+        "Please contact the school."
+    )
+    if sent:
+        flash("Fee reminder SMS sent to the parent/guardian.", "success")
+    elif reason == 'no_parent_phone':
+        flash("No parent/guardian phone number is on file.", "warning")
+    else:
+        flash(f"Fee reminder could not be sent ({reason.replace('_', ' ')}).", "warning")
+    return redirect(url_for('debtors'))
 
 
 @app.route('/manage-school-logo', methods=['GET', 'POST'])
@@ -6885,6 +8413,10 @@ def manage_academic_period():
             active_period.term = term
             active_period.academic_year = academic_year
 
+        _finance_audit(
+            'updated', 'active_academic_period',
+            details=f"{term} {academic_year}"
+        )
         db.session.commit()
         flash("Active term and academic year saved.", "success")
         return redirect(url_for('manage_academic_period'))
@@ -6908,10 +8440,92 @@ def manage_fees():
     ).all()
 
     if request.method == 'POST':
+        action = request.form.get('action', 'legacy')
+        if action == 'category':
+            if current_user.role != 'admin':
+                abort(403)
+            name = (request.form.get('category_name') or '').strip()
+            if not name or len(name) > 100:
+                flash("Enter a fee category name of 1–100 characters.", "warning")
+                return redirect(url_for('manage_fees'))
+            category = FeeCategory.query.filter_by(
+                school_id=current_user.school_id,
+                name=name
+            ).first()
+            if category:
+                flash("That fee category already exists.", "warning")
+            else:
+                category = FeeCategory(
+                    school_id=current_user.school_id,
+                    name=name
+                )
+                db.session.add(category)
+                _finance_audit("created", "fee_category", details=name)
+                db.session.commit()
+                flash("Fee category created.", "success")
+            return redirect(url_for('manage_fees'))
+
+        if action == 'category_schedule':
+            class_id = request.form.get('class_id', type=int)
+            category_id = request.form.get('fee_category_id', type=int)
+            term = (request.form.get('term') or '').strip()
+            academic_year = (request.form.get('academic_year') or '').strip()
+            classroom = SchoolClass.query.filter_by(
+                id=class_id,
+                school_id=current_user.school_id
+            ).first() if class_id else None
+            category = FeeCategory.query.filter_by(
+                id=category_id,
+                school_id=current_user.school_id,
+                active=True
+            ).first() if category_id else None
+            try:
+                amount = _money(request.form.get('amount'))
+                if amount <= 0:
+                    raise ValueError
+            except (InvalidOperation, ValueError, TypeError):
+                amount = None
+            if (
+                classroom is None or category is None
+                or term not in {'Term 1', 'Term 2', 'Term 3'}
+                or not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', academic_year)
+                or amount is None
+            ):
+                flash("Enter a valid class, category, term, year, and fee amount.", "warning")
+                return redirect(url_for('manage_fees'))
+            fee_item = TermFeeItem.query.filter_by(
+                class_id=classroom.id,
+                fee_category_id=category.id,
+                term=term,
+                academic_year=academic_year
+            ).first()
+            if fee_item is None:
+                fee_item = TermFeeItem(
+                    class_id=classroom.id,
+                    fee_category_id=category.id,
+                    term=term,
+                    academic_year=academic_year,
+                    amount=amount
+                )
+                db.session.add(fee_item)
+            else:
+                fee_item.amount = amount
+            _finance_audit(
+                "saved", "fee_schedule",
+                details=f"{classroom.name}: {category.name}, {term} {academic_year}: GHS {amount}"
+            )
+            db.session.commit()
+            flash("Fee category schedule saved.", "success")
+            return redirect(url_for('manage_fees'))
+
         class_id = request.form.get('class_id', type=int)
         term = (request.form.get('term') or '').strip()
         academic_year = (request.form.get('academic_year') or '').strip()
-        if not class_id or not term or not academic_year:
+        if (
+            not class_id
+            or term not in {'Term 1', 'Term 2', 'Term 3'}
+            or not re.fullmatch(r'\d{4}(?:[/\-]\d{2,4})?', academic_year)
+        ):
             flash("Select a class and enter the term and academic year.", "warning")
             return redirect(url_for('manage_fees'))
 
@@ -6959,6 +8573,10 @@ def manage_fees():
             legacy_fee = FeeStructure(class_id=class_id)
             db.session.add(legacy_fee)
         legacy_fee.amount = amounts["tuition_fee"]
+        _finance_audit(
+            "saved", "fee_schedule",
+            details=f"{classroom.name}: {term} {academic_year}"
+        )
         db.session.commit()
 
         flash(
@@ -6981,11 +8599,28 @@ def manage_fees():
         )
         .all()
     )
+    fee_categories = FeeCategory.query.filter_by(
+        school_id=current_user.school_id,
+        active=True
+    ).order_by(FeeCategory.name).all()
+    category_fees = (
+        TermFeeItem.query.join(SchoolClass)
+        .join(FeeCategory)
+        .filter(SchoolClass.school_id == current_user.school_id)
+        .order_by(
+            TermFeeItem.academic_year.desc(),
+            TermFeeItem.term,
+            SchoolClass.name,
+            FeeCategory.name
+        ).all()
+    )
 
     return render_template(
         'manage_fees.html',
         classes=classes,
-        fees=fees
+        fees=fees,
+        fee_categories=fee_categories,
+        category_fees=category_fees
     )
 
 @app.route('/pay_all/<int:student_id>', methods=['POST'])
@@ -6993,8 +8628,13 @@ def manage_fees():
 @role_required('accountant', 'admin')
 def pay_all(student_id):
 
+    Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
     invoices = Invoice.query.filter(
         Invoice.student_id == student_id,
+        Invoice.status != 'Cancelled',
         Invoice.amount > func.coalesce(Invoice.partial_paid, 0)
     ).all()
     if not invoices:
@@ -7011,12 +8651,174 @@ def pay_all(student_id):
     flash("Payments recorded for all outstanding invoices.", "success")
     return redirect(url_for('payment_system'))
 
+
+@app.route('/finance/discounts', methods=['GET', 'POST'])
+@login_required
+@role_required('accountant', 'admin')
+def finance_discounts():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+
+    if request.method == 'POST':
+        student = Student.query.filter_by(
+            id=request.form.get('student_id', type=int),
+            school_id=current_user.school_id
+        ).first()
+        name = (request.form.get('name') or '').strip()
+        discount_type = request.form.get('discount_type')
+        try:
+            value = _money(request.form.get('value') or 0)
+        except (InvalidOperation, ValueError, TypeError):
+            value = None
+        valid = (
+            student is not None
+            and bool(name)
+            and len(name) <= 120
+            and discount_type in {'percent', 'fixed', 'waiver'}
+            and value is not None
+            and (
+                (discount_type == 'percent' and 0 < value <= 100)
+                or (discount_type == 'fixed' and value > 0)
+                or (discount_type == 'waiver' and value == 0)
+            )
+        )
+        if not valid:
+            flash("Enter a valid student and discount/waiver.", "warning")
+            return redirect(url_for('finance_discounts'))
+
+        StudentDiscount.query.filter_by(
+            student_id=student.id,
+            active=True
+        ).update({"active": False}, synchronize_session=False)
+        discount = StudentDiscount(
+            student_id=student.id,
+            name=name,
+            discount_type=discount_type,
+            value=value,
+            created_by=current_user.id
+        )
+        db.session.add(discount)
+        _finance_audit(
+            "assigned", "student_discount", details=f"{student.name}: {name}"
+        )
+        db.session.commit()
+        flash("The student's active discount or waiver was saved.", "success")
+        return redirect(url_for('finance_discounts'))
+
+    students = Student.query.filter_by(
+        school_id=current_user.school_id
+    ).order_by(Student.name).all()
+    discounts = (
+        StudentDiscount.query.join(Student)
+        .filter(Student.school_id == current_user.school_id)
+        .order_by(StudentDiscount.active.desc(), Student.name)
+        .all()
+    )
+    return render_template(
+        'finance_discounts.html',
+        students=students,
+        discounts=discounts
+    )
+
+
+@app.route('/finance/audit')
+@login_required
+@role_required('accountant', 'admin')
+def finance_audit():
+    school_redirect = _require_current_school()
+    if school_redirect:
+        return school_redirect
+    logs = FinanceAuditLog.query.filter_by(
+        school_id=current_user.school_id
+    ).order_by(
+        FinanceAuditLog.created_at.desc(),
+        FinanceAuditLog.id.desc()
+    ).limit(250).all()
+    return render_template('finance_audit.html', logs=logs)
+
+
+@app.route('/payment-receipt/<int:payment_id>')
+@login_required
+@role_required('accountant', 'admin')
+def payment_receipt(payment_id):
+    payment = Payment.query.filter_by(
+        id=payment_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    balance = (
+        float(payment.balance_after)
+        if payment.balance_after is not None
+        else max(
+            float(payment.invoice.amount or 0)
+            - float(payment.invoice.partial_paid or 0),
+            0
+        )
+    )
+    return render_template(
+        'payment_receipt.html',
+        payment=payment,
+        balance=balance
+    )
+
+
+@app.route('/payment-receipt/<int:payment_id>/pdf')
+@login_required
+@role_required('accountant', 'admin')
+def payment_receipt_pdf(payment_id):
+    payment = Payment.query.filter_by(
+        id=payment_id,
+        school_id=current_user.school_id
+    ).first_or_404()
+    balance_after = (
+        float(payment.balance_after)
+        if payment.balance_after is not None
+        else max(
+            float(payment.invoice.amount or 0)
+            - float(payment.invoice.partial_paid or 0),
+            0
+        )
+    )
+    output = io.BytesIO()
+    pdf = canvas.Canvas(output)
+    pdf.setTitle(f"Payment Receipt {payment.receipt_no or payment.id}")
+    lines = [
+        ("PAYMENT RECEIPT", 18),
+        (f"Receipt No: {payment.receipt_no or 'N/A'}", 12),
+        (f"Date: {payment.payment_date.strftime('%Y-%m-%d %H:%M') if payment.payment_date else 'N/A'}", 12),
+        (f"Student: {payment.student.name}", 12),
+        (f"Admission No: {payment.student.admission_no or 'N/A'}", 12),
+        (f"Class: {payment.student.classroom.name if payment.student.classroom else 'N/A'}", 12),
+        (f"Term / Year: {payment.invoice.term or 'N/A'} / {payment.invoice.academic_year or 'N/A'}", 12),
+        (f"Amount Received: GHS {float(payment.amount_paid):.2f}", 12),
+        (f"Applied to Invoice: GHS {float(payment.amount_applied or 0):.2f}", 12),
+        (f"Invoice Balance: GHS {balance_after:.2f}", 12),
+        (f"Method: {payment.method}", 12),
+    ]
+    y = 780
+    for text_value, font_size in lines:
+        pdf.setFont("Helvetica-Bold" if font_size == 18 else "Helvetica", font_size)
+        pdf.drawString(72, y, text_value)
+        y -= 34 if font_size == 18 else 25
+    pdf.save()
+    output.seek(0)
+    return send_file(
+        output,
+        mimetype='application/pdf',
+        as_attachment=True,
+        download_name=f"{payment.receipt_no or 'receipt'}.pdf"
+    )
+
+
 @app.route('/pay_partial/<int:invoice_id>', methods=['POST'])
 @login_required
 @role_required('accountant', 'admin')
 def pay_partial(invoice_id):
 
-    invoice = Invoice.query.get_or_404(invoice_id)
+    invoice = Invoice.query.join(Student).filter(
+        Invoice.id == invoice_id,
+        Student.school_id == current_user.school_id
+    ).first_or_404()
 
     try:
         amount = float(request.form.get('amount', ''))
@@ -7034,25 +8836,39 @@ def pay_partial(invoice_id):
 
 @app.route('/receipt/<int:student_id>')
 @login_required
+@role_required('accountant', 'admin')
 def receipt(student_id):
 
-    student = Student.query.get_or_404(student_id)
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
     invoices = Invoice.query.filter_by(student_id=student_id).all()
-
-    total_paid = sum(i.amount for i in invoices if i.status == "Paid")
+    payments = Payment.query.filter_by(
+        student_id=student_id
+    ).order_by(
+        Payment.payment_date.desc(),
+        Payment.id.desc()
+    ).all()
+    total_paid = sum(float(payment.amount_paid or 0) for payment in payments)
 
     return render_template(
         "receipt.html",
         student=student,
         invoices=invoices,
+        payments=payments,
         total_paid=total_paid
     )
 
 @app.route('/download_receipt/<int:student_id>')
 @login_required
+@role_required('accountant', 'admin')
 def download_receipt(student_id):
 
-    student = Student.query.get_or_404(student_id)
+    student = Student.query.filter_by(
+        id=student_id,
+        school_id=current_user.school_id
+    ).first_or_404()
     invoices = Invoice.query.filter_by(student_id=student_id).all()
 
     response = make_response()
@@ -7071,15 +8887,27 @@ def download_receipt(student_id):
     pdf.save()
     return response
 
-@app.route('/delete_finance/<int:id>')
+@app.route('/delete_finance/<int:id>', methods=['POST'])
 @login_required
+@role_required('admin')
 def delete_finance(id):
-    invoice = Invoice.query.get_or_404(id)
-
-    db.session.delete(invoice)
+    invoice = Invoice.query.join(Student).filter(
+        Invoice.id == id,
+        Student.school_id == current_user.school_id
+    ).first_or_404()
+    if invoice.status == 'Cancelled':
+        flash("This invoice is already cancelled.", "info")
+        return redirect(url_for('finance'))
+    if (
+        Payment.query.filter_by(invoice_id=invoice.id).first()
+        or float(invoice.partial_paid or 0) > 0
+    ):
+        flash("An invoice with payment or credit applied cannot be cancelled or deleted.", "warning")
+        return redirect(url_for('finance'))
+    invoice.status = 'Cancelled'
+    _finance_audit("cancelled", "invoice", invoice.id, "Cancelled by school administrator")
     db.session.commit()
-
-    flash("Finance record deleted successfully", "success")
+    flash("Invoice cancelled. Its audit history has been retained.", "success")
     return redirect(url_for('finance'))
 
 @app.route('/pay_invoice/<int:invoice_id>', methods=['POST'])
@@ -7087,7 +8915,10 @@ def delete_finance(id):
 @role_required('accountant', 'admin')
 def pay_invoice(invoice_id):
 
-    invoice = Invoice.query.get_or_404(invoice_id)
+    invoice = Invoice.query.join(Student).filter(
+        Invoice.id == invoice_id,
+        Student.school_id == current_user.school_id
+    ).first_or_404()
 
     try:
         amount = float(request.form.get('amount', ''))
@@ -7112,9 +8943,13 @@ def students_api():
 
 @app.route('/print_invoice/<int:id>')
 @login_required
+@role_required('accountant', 'admin')
 def print_invoice(id):
 
-    invoice = Invoice.query.get_or_404(id)
+    invoice = Invoice.query.join(Student).filter(
+        Invoice.id == id,
+        Student.school_id == current_user.school_id
+    ).first_or_404()
 
     payments = Payment.query.filter_by(
         invoice_id=invoice.id
@@ -7138,22 +8973,30 @@ def print_invoice(id):
 
 
 
-@app.route('/delete_invoice/<int:id>')
+@app.route('/delete_invoice/<int:id>', methods=['POST'])
+@login_required
+@role_required('admin')
 def delete_invoice(id):
 
-    invoice = Invoice.query.get_or_404(id)
-
-    Payment.query.filter_by(
-        invoice_id=invoice.id
-    ).delete()
-
-    db.session.delete(invoice)
-
+    invoice = Invoice.query.join(Student).filter(
+        Invoice.id == id,
+        Student.school_id == current_user.school_id
+    ).first_or_404()
+    if invoice.status == 'Cancelled':
+        flash("This invoice is already cancelled.", "info")
+        return redirect(url_for('invoices'))
+    if (
+        Payment.query.filter_by(invoice_id=invoice.id).first()
+        or float(invoice.partial_paid or 0) > 0
+    ):
+        flash("An invoice with payment or credit applied cannot be cancelled or deleted.", "warning")
+        return redirect(url_for('invoices'))
+    invoice.status = 'Cancelled'
+    _finance_audit("cancelled", "invoice", invoice.id, "Cancelled by school administrator")
     db.session.commit()
+    flash("Invoice cancelled. Its audit history has been retained.", "success")
 
-    flash("Invoice deleted successfully")
-
-    return redirect(url_for('finance'))
+    return redirect(url_for('invoices'))
 
 # =========================
 # AI PREDICTION
