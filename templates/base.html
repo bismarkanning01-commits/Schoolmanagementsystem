@@ -86,16 +86,20 @@
             <a href="{{ url_for('finance_budgets') }}">Term Budgets</a>
             <a href="{{ url_for('finance_audit') }}">Finance Audit</a>
 
-            <h6 class="sidebar-heading">ADMINISTRATION</h6>
-
+            <h6 class="sidebar-heading">ACADEMIC STRUCTURE</h6>
             <a href="{{ url_for('manage_academic_period') }}">Set Active Term &amp; Year</a>
-            <a href="{{ url_for('manage_school_logo') }}">School Logo</a>
+
+            <h6 class="sidebar-heading">ADMINISTRATION</h6>
             <a href="{{ url_for('manage_staff') }}">
                 <i class="bi bi-person-badge-fill" aria-hidden="true"></i>
                 Manage Staff
             </a>
 
-            <a href="{{ url_for('change_password') }}">Change Password</a>
+            <details class="sidebar-settings" {% if request.endpoint in ['manage_school_logo', 'change_password'] %}open{% endif %}>
+                <summary><i class="bi bi-gear" aria-hidden="true"></i> Settings</summary>
+                <a href="{{ url_for('manage_school_logo') }}">School Logo</a>
+                <a href="{{ url_for('change_password') }}">Change Password</a>
+            </details>
 
             <div class="sidebar-bottom">
                 <a href="{{ url_for('logout') }}" class="logout-btn">

@@ -121,6 +121,49 @@ body {
     color: white;
 }
 
+.sidebar-settings {
+    margin: 8px 0;
+    border-radius: 10px;
+}
+
+.sidebar-settings[open] {
+    background: rgba(255, 255, 255, .04);
+}
+
+.sidebar-settings summary {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 10px;
+    border-radius: 10px;
+    color: #cbd5e1;
+    list-style: none;
+    cursor: pointer;
+}
+
+.sidebar-settings summary::-webkit-details-marker {
+    display: none;
+}
+
+.sidebar-settings summary::after {
+    content: "+";
+    margin-left: auto;
+    color: rgba(255, 255, 255, .7);
+}
+
+.sidebar-settings[open] summary::after {
+    content: "−";
+}
+
+.sidebar-settings summary:hover {
+    background: rgba(255, 255, 255, .08);
+    color: white;
+}
+
+.sidebar-settings a {
+    padding-left: 32px;
+}
+
 .sidebar-header {
     margin-bottom: 20px;
 }
@@ -197,21 +240,27 @@ body {
 }
 
 .btn-primary {
+    --bs-btn-color: #fff;
     --bs-btn-bg: var(--school-accent);
     --bs-btn-border-color: var(--school-accent);
-    --bs-btn-hover-bg: var(--school-primary);
-    --bs-btn-hover-border-color: var(--school-primary);
-    --bs-btn-active-bg: var(--school-primary);
-    --bs-btn-active-border-color: var(--school-primary);
+    --bs-btn-hover-color: #fff;
+    --bs-btn-hover-bg: var(--school-accent);
+    --bs-btn-hover-border-color: var(--school-accent);
+    --bs-btn-active-color: #fff;
+    --bs-btn-active-bg: var(--school-accent);
+    --bs-btn-active-border-color: var(--school-accent);
 }
 
 .btn-outline-primary {
     --bs-btn-color: var(--school-accent);
+    --bs-btn-bg: transparent;
     --bs-btn-border-color: var(--school-accent);
-    --bs-btn-hover-bg: var(--school-accent);
+    --bs-btn-hover-color: var(--school-accent);
+    --bs-btn-hover-bg: transparent;
     --bs-btn-hover-border-color: var(--school-accent);
-    --bs-btn-active-bg: var(--school-primary);
-    --bs-btn-active-border-color: var(--school-primary);
+    --bs-btn-active-color: var(--school-accent);
+    --bs-btn-active-bg: transparent;
+    --bs-btn-active-border-color: var(--school-accent);
 }
 
 .text-primary,
