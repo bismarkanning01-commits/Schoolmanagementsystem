@@ -121,6 +121,11 @@ body {
     color: white;
 }
 
+.sidebar a.sidebar-section-link {
+    color: white;
+    font-weight: 600;
+}
+
 .sidebar-settings {
     margin: 8px 0;
     border-radius: 10px;
